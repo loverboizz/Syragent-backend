@@ -93,6 +93,11 @@ class Service(Base):
         cascade="all, delete-orphan",
         lazy="selectin",
     )
+    user_scopes: Mapped[list["UserServiceScope"]] = relationship(
+        "UserServiceScope",
+        back_populates="service",
+        cascade="all, delete-orphan",
+    )
 
     def __repr__(self) -> str:
         return f"<Service(id={self.id}, code='{self.code}')>"

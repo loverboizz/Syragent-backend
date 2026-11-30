@@ -78,11 +78,13 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 # ---------------------------------------------------------------------------
 def create_access_token(
     subject: str | uuid.UUID | Any,
+    token_version: int = 1,
     expires_delta: timedelta | None = None,
 ) -> str:
     """
     Generate a signed JWT access token for a user.
     `subject` is typically the user's UUID string.
+    `token_version` (`tv`) enables immediate token revocation on deactivation/password reset.
     """
     if expires_delta:
         expire = datetime.now(timezone.utc) + expires_delta
@@ -93,6 +95,7 @@ def create_access_token(
 
     to_encode = {
         "sub": str(subject),
+        "tv": int(token_version),
         "exp": expire,
         "iat": datetime.now(timezone.utc),
     }

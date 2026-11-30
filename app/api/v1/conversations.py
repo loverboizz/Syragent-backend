@@ -14,7 +14,12 @@ from sqlalchemy.orm import selectinload, joinedload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.deps import get_current_active_user
+from app.core.deps import (
+    apply_service_scope_filter,
+    require_permissions,
+    user_can_access_service,
+)
+from app.core.permissions import PermissionCode
 from app.models.conversation import ConversationSession, ChatMessageRecord
 from app.models.service import Service
 from app.models.user import User
@@ -31,10 +36,10 @@ router = APIRouter(prefix="/conversations", tags=["Conversations"])
 @router.get(
     "/",
     response_model=list[ConversationSessionResponse],
-    summary="List conversations for caller's company",
+    summary="List conversations for caller's company within service scope",
 )
 async def list_conversations(
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.CONVERSATION_READ))],
     db: Annotated[AsyncSession, Depends(get_db)],
     service_id: uuid.UUID | None = Query(None, description="Filter by service"),
     status_filter: str | None = Query(None, alias="status", description="Filter by status (active/resolved/needs_support)"),
@@ -43,9 +48,15 @@ async def list_conversations(
     offset: int = Query(0, ge=0),
 ):
     """
-    List all conversation sessions scoped strictly to the current user's company.
+    List all conversation sessions scoped strictly to the current user's company and Service Scope.
     Supports filtering by service, status, and text search.
     """
+    if service_id and not user_can_access_service(current_user, service_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không được phân quyền xem hội thoại của dịch vụ này.",
+        )
+
     stmt = (
         select(ConversationSession)
         .join(Service, ConversationSession.service_id == Service.id)
@@ -53,6 +64,7 @@ async def list_conversations(
         .options(joinedload(ConversationSession.service))
         .order_by(desc(ConversationSession.last_active_at))
     )
+    stmt = apply_service_scope_filter(stmt, current_user, ConversationSession.service_id)
 
     if service_id:
         stmt = stmt.where(ConversationSession.service_id == service_id)
@@ -112,7 +124,7 @@ async def list_conversations(
 )
 async def get_conversation(
     session_id: uuid.UUID,
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.CONVERSATION_READ))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
@@ -137,6 +149,12 @@ async def get_conversation(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Conversation session '{session_id}' not found.",
+        )
+
+    if not user_can_access_service(current_user, session.service_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không được phân quyền xem hội thoại của dịch vụ này.",
         )
 
     # Sort messages chronologically
@@ -176,7 +194,7 @@ async def get_conversation(
 async def update_conversation(
     session_id: uuid.UUID,
     payload: ConversationUpdate,
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.CONVERSATION_UPDATE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
@@ -198,6 +216,12 @@ async def update_conversation(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Conversation session '{session_id}' not found.",
+        )
+
+    if not user_can_access_service(current_user, session.service_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không được phân quyền cập nhật hội thoại của dịch vụ này.",
         )
 
     if payload.status is not None:
@@ -230,7 +254,7 @@ async def update_conversation(
 )
 async def delete_conversation(
     session_id: uuid.UUID,
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.CONVERSATION_DELETE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
@@ -251,6 +275,12 @@ async def delete_conversation(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Conversation session '{session_id}' not found.",
+        )
+
+    if not user_can_access_service(current_user, session.service_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không được phân quyền xóa hội thoại của dịch vụ này.",
         )
 
     await db.delete(session)

@@ -61,6 +61,15 @@ class ServiceUpdate(BaseModel):
     widget_config: dict | None = None
 
 
+class ServiceWidgetConfigUpdate(BaseModel):
+    """Dedicated schema for updating Widget appearance (gated by widget:update permission)."""
+
+    widget_config: dict = Field(
+        ...,
+        description="Custom widget styling, greeting, avatar, position, and starter prompts",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Response Schemas
 # ---------------------------------------------------------------------------

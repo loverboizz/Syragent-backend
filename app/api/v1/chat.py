@@ -53,15 +53,25 @@ async def _build_authenticated_user_context(
     try:
         import uuid as _uuid
         user_id = _uuid.UUID(str(payload["sub"]))
-        user_res = await db.execute(select(User).where(User.id == user_id))
+        user_res = await db.execute(
+            select(User)
+            .options(selectinload(User.service_scopes))
+            .where(User.id == user_id)
+        )
         user = user_res.scalar_one_or_none()
-        if not user:
+        if not user or not user.is_active:
             return ""
 
         comp_res = await db.execute(select(Company).where(Company.id == user.company_id))
         company = comp_res.scalar_one_or_none()
 
-        svc_res = await db.execute(select(Service).where(Service.company_id == user.company_id))
+        from app.core.deps import apply_service_scope_filter
+        svc_stmt = apply_service_scope_filter(
+            select(Service).where(Service.company_id == user.company_id),
+            user,
+            Service.id,
+        )
+        svc_res = await db.execute(svc_stmt)
         services = svc_res.scalars().all()
 
         svc_descriptions = [

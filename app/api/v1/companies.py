@@ -13,7 +13,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.deps import get_current_active_user, require_super_admin
+from app.core.deps import get_current_active_user, require_permissions
+from app.core.permissions import PermissionCode
 from app.models.company import Company
 from app.models.user import User
 from app.schemas.company import CompanyResponse, CompanyUpdate
@@ -46,11 +47,11 @@ async def get_my_company(
 @router.patch(
     "/me",
     response_model=CompanyResponse,
-    summary="Update company details (Super Admin only)",
+    summary="Update company details",
 )
 async def update_my_company(
     payload: CompanyUpdate,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_admin: Annotated[User, Depends(require_permissions(PermissionCode.COMPANY_UPDATE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Update the company name. Enforces uniqueness across companies."""
