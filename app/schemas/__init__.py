@@ -6,6 +6,7 @@ from app.schemas.company import CompanyUpdate, CompanyResponse
 from app.schemas.service import (
     ServiceCreate,
     ServiceUpdate,
+    ServiceWidgetConfigUpdate,
     ServiceResponse,
     ServiceDetailResponse,
 )
@@ -15,10 +16,12 @@ from app.schemas.agent import (
     AgentResponse,
 )
 from app.schemas.user import (
+    PermissionDefinitionResponse,
     UserRegisterRequest,
     UserLoginRequest,
     TokenResponse,
     SubAdminCreate,
+    SubAdminUpdate,
     UserStatusUpdate,
     UserResponse,
 )
@@ -44,15 +47,18 @@ __all__ = [
     "CompanyResponse",
     "ServiceCreate",
     "ServiceUpdate",
+    "ServiceWidgetConfigUpdate",
     "ServiceResponse",
     "ServiceDetailResponse",
     "AgentCreate",
     "AgentUpdate",
     "AgentResponse",
+    "PermissionDefinitionResponse",
     "UserRegisterRequest",
     "UserLoginRequest",
     "TokenResponse",
     "SubAdminCreate",
+    "SubAdminUpdate",
     "UserStatusUpdate",
     "UserResponse",
     "DocumentIngestTextRequest",

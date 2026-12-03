@@ -1,12 +1,14 @@
 """
-Service Management Endpoints (Multi-Tenant Scoped).
+Service Management Endpoints (Multi-Tenant & Service-Scope Enforced).
 
 Handles:
-  - POST   /api/v1/services/             : Create a new Service (Super Admin only)
-  - GET    /api/v1/services/             : List all Services of the caller's company
-  - GET    /api/v1/services/{service_id} : Get Service details with attached AI Agent
-  - PATCH  /api/v1/services/{service_id} : Update Service details (Super Admin only)
-  - DELETE /api/v1/services/{service_id} : Deactivate / soft-delete Service (Super Admin only)
+  - POST   /api/v1/services/                           : Create a new Service (service:create)
+  - GET    /api/v1/services/                           : List Services within caller's scope
+  - GET    /api/v1/services/stats                      : Aggregated dashboard stats within caller's scope
+  - GET    /api/v1/services/{service_id}               : Get Service details with attached AI Agent
+  - PATCH  /api/v1/services/{service_id}               : Update Service details (service:update)
+  - PATCH  /api/v1/services/{service_id}/widget-config : Update Widget appearance (widget:update)
+  - DELETE /api/v1/services/{service_id}               : Deactivate / soft-delete Service (service:delete)
 """
 
 import uuid
@@ -14,20 +16,32 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
-from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
-from app.core.deps import get_current_active_user, require_super_admin
+from app.core.deps import (
+    apply_service_scope_filter,
+    get_current_active_user,
+    require_permissions,
+    verify_service_access,
+)
+from app.core.permissions import (
+    PermissionCode,
+    SERVICE_ACCESS_PERMISSIONS,
+    ServiceScopeMode,
+)
 from app.models.agent import Agent
 from app.models.knowledge_chunk import KnowledgeChunk
 from app.models.service import Service
-from app.models.user import User
+from app.models.user import User, UserRole
+from app.models.user_permission import UserServiceScope
 from app.schemas.service import (
     ServiceCreate,
     ServiceDetailResponse,
     ServiceResponse,
     ServiceUpdate,
+    ServiceWidgetConfigUpdate,
 )
 
 router = APIRouter(prefix="/services", tags=["Services"])
@@ -37,18 +51,19 @@ router = APIRouter(prefix="/services", tags=["Services"])
     "/",
     response_model=ServiceResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Create a new Service (Super Admin only)",
+    summary="Create a new Service",
 )
 async def create_service(
     payload: ServiceCreate,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_CREATE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
     Create a new Service for the authenticated company:
       - Validates unique service code
       - Enforces service_url format for CORS whitelisting
-      - Associates service with current_admin.company_id
+      - Associates service with current_user.company_id
+      - If creator is a SELECTED-scope Sub-Admin, auto-grants them scope for the newly created service
     """
     # 1. Check if unique code is already taken
     existing_code = await db.execute(
@@ -62,7 +77,7 @@ async def create_service(
 
     # 2. Create Service
     service = Service(
-        company_id=current_admin.company_id,
+        company_id=current_user.company_id,
         name=payload.name,
         code=payload.code,
         service_url=str(payload.service_url),
@@ -71,27 +86,39 @@ async def create_service(
     )
     db.add(service)
     await db.flush()
-    await db.refresh(service)
 
+    # 3. Auto-scope creator if they operate in SELECTED mode
+    if (
+        current_user.role != UserRole.SUPER_ADMIN
+        and current_user.service_scope_mode == ServiceScopeMode.SELECTED.value
+    ):
+        db.add(UserServiceScope(user_id=current_user.id, service_id=service.id))
+        await db.flush()
+
+    await db.refresh(service)
     return service
 
 
 @router.get(
     "/",
     response_model=list[ServiceDetailResponse],
-    summary="List all Services in the company",
+    summary="List Services accessible to the current user",
 )
 async def list_services(
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[
+        User,
+        Depends(require_permissions(*SERVICE_ACCESS_PERMISSIONS, require_all=False)),
+    ],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    """List all services belonging to the authenticated user's company."""
+    """List services belonging to the caller's company, filtered by their Service Scope."""
     query = (
         select(Service)
         .options(selectinload(Service.agent))
         .where(Service.company_id == current_user.company_id)
         .order_by(Service.created_at.desc())
     )
+    query = apply_service_scope_filter(query, current_user, Service.id)
     result = await db.execute(query)
     return result.scalars().all()
 
@@ -105,12 +132,23 @@ async def get_services_stats(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
-    Returns aggregated metrics for the company in high-performance single queries:
+    Returns aggregated metrics scoped strictly to the services accessible by the user:
     - total_services
     - active_services
     - configured_agents
     - total_chunks
     """
+    if (
+        current_user.role != UserRole.SUPER_ADMIN
+        and not (current_user.permission_codes & SERVICE_ACCESS_PERMISSIONS)
+    ):
+        return {
+            "total_services": 0,
+            "active_services": 0,
+            "configured_agents": 0,
+            "total_chunks": 0,
+        }
+
     cid = current_user.company_id
 
     # 1. Total and active services
@@ -118,6 +156,7 @@ async def get_services_stats(
         func.count(Service.id).label("total"),
         func.count(Service.id).filter(Service.is_active == True).label("active"),
     ).where(Service.company_id == cid)
+    srv_query = apply_service_scope_filter(srv_query, current_user, Service.id)
     srv_res = await db.execute(srv_query)
     total_srv, active_srv = srv_res.one()
 
@@ -127,6 +166,7 @@ async def get_services_stats(
         .join(Service, Agent.service_id == Service.id)
         .where(Service.company_id == cid)
     )
+    agent_query = apply_service_scope_filter(agent_query, current_user, Service.id)
     agent_res = await db.execute(agent_query)
     total_agents = agent_res.scalar() or 0
 
@@ -137,6 +177,7 @@ async def get_services_stats(
         .join(Service, Agent.service_id == Service.id)
         .where(Service.company_id == cid)
     )
+    chunk_query = apply_service_scope_filter(chunk_query, current_user, Service.id)
     chunk_res = await db.execute(chunk_query)
     total_chunks = chunk_res.scalar() or 0
 
@@ -155,60 +196,34 @@ async def get_services_stats(
 )
 async def get_service(
     service_id: uuid.UUID,
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[
+        User,
+        Depends(require_permissions(*SERVICE_ACCESS_PERMISSIONS, require_all=False)),
+    ],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
     Retrieve service details including its dedicated AI Agent (if configured).
-    Strict multi-tenant security: rejects access to other companies' services.
+    Enforces both tenant isolation and per-user service scope.
     """
-    query = (
-        select(Service)
-        .options(selectinload(Service.agent))
-        .where(
-            Service.id == service_id,
-            Service.company_id == current_user.company_id,
-        )
-    )
-    result = await db.execute(query)
-    service = result.scalar_one_or_none()
-
-    if not service:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Service not found in your organization.",
-        )
-
-    return service
+    return await verify_service_access(service_id, current_user, db, load_agent=True)
 
 
 @router.patch(
     "/{service_id}",
     response_model=ServiceResponse,
-    summary="Update Service details (Super Admin only)",
+    summary="Update Service details",
 )
 async def update_service(
     service_id: uuid.UUID,
     payload: ServiceUpdate,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_UPDATE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    """Update service name, code, service_url, or active status."""
-    # 1. Fetch service ensuring tenant ownership
-    query = select(Service).where(
-        Service.id == service_id,
-        Service.company_id == current_admin.company_id,
-    )
-    result = await db.execute(query)
-    service = result.scalar_one_or_none()
+    """Update service name, code, service_url, active status, or widget config."""
+    service = await verify_service_access(service_id, current_user, db)
 
-    if not service:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Service not found in your organization.",
-        )
-
-    # 2. Check code uniqueness if being changed
+    # Check code uniqueness if being changed
     if payload.code and payload.code != service.code:
         existing_code = await db.execute(
             select(Service).where(
@@ -223,7 +238,6 @@ async def update_service(
             )
         service.code = payload.code
 
-    # 3. Apply optional updates
     if payload.name is not None:
         service.name = payload.name
     if payload.service_url is not None:
@@ -239,34 +253,43 @@ async def update_service(
     return service
 
 
+@router.patch(
+    "/{service_id}/widget-config",
+    response_model=ServiceResponse,
+    summary="Update Service Widget appearance configuration",
+)
+async def update_service_widget_config(
+    service_id: uuid.UUID,
+    payload: ServiceWidgetConfigUpdate,
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.WIDGET_UPDATE))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """
+    Dedicated endpoint for customizing Chat Widget appearance (colors, greeting, avatar, prompts)
+    without granting access to modify service_url whitelist, slug, or active status.
+    """
+    service = await verify_service_access(service_id, current_user, db)
+    service.widget_config = payload.widget_config
+    await db.flush()
+    await db.refresh(service)
+    return service
+
+
 @router.delete(
     "/{service_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Deactivate Service (Super Admin only)",
+    summary="Deactivate Service",
 )
 async def deactivate_service(
     service_id: uuid.UUID,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_DELETE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
     Soft-delete / deactivate a Service.
     Widgets embedded on external landing pages will be denied access.
     """
-    query = select(Service).where(
-        Service.id == service_id,
-        Service.company_id == current_admin.company_id,
-    )
-    result = await db.execute(query)
-    service = result.scalar_one_or_none()
-
-    if not service:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Service not found in your organization.",
-        )
-
+    service = await verify_service_access(service_id, current_user, db)
     service.is_active = False
     await db.flush()
     return None
-

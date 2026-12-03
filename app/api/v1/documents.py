@@ -17,10 +17,9 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.deps import get_current_active_user, require_super_admin
-from app.models.agent import Agent
+from app.core.deps import require_permissions, verify_agent_access
+from app.core.permissions import PermissionCode
 from app.models.knowledge_chunk import KnowledgeChunk
-from app.models.service import Service
 from app.models.user import User
 from app.schemas.document import (
     BatchIngestResponse,
@@ -35,30 +34,6 @@ from app.services.embedding import get_embeddings_batch
 router = APIRouter(prefix="/agents/{agent_id}/documents", tags=["Knowledge Base"])
 
 
-async def _verify_agent_tenant(
-    agent_id: uuid.UUID,
-    company_id: uuid.UUID,
-    db: AsyncSession,
-) -> Agent:
-    """Helper to verify agent exists and belongs to the caller's company."""
-    query = (
-        select(Agent)
-        .join(Service, Agent.service_id == Service.id)
-        .where(
-            Agent.id == agent_id,
-            Service.company_id == company_id,
-        )
-    )
-    result = await db.execute(query)
-    agent = result.scalar_one_or_none()
-    if not agent:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Agent not found in your organization.",
-        )
-    return agent
-
-
 @router.post(
     "/text",
     response_model=IngestResponse,
@@ -68,7 +43,7 @@ async def _verify_agent_tenant(
 async def ingest_text(
     agent_id: uuid.UUID,
     payload: DocumentIngestTextRequest,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.KNOWLEDGE_WRITE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
@@ -77,7 +52,7 @@ async def ingest_text(
       2. Generates 768-d vector embeddings concurrently via Gemini.
       3. Saves to knowledge_chunks with agent_id isolation.
     """
-    await _verify_agent_tenant(agent_id, current_admin.company_id, db)
+    await verify_agent_access(agent_id, current_user, db)
 
     # 1. Chunk text
     chunks = split_text(payload.content)
@@ -119,7 +94,7 @@ async def ingest_text(
 )
 async def upload_documents(
     agent_id: uuid.UUID,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.KNOWLEDGE_WRITE))],
     db: Annotated[AsyncSession, Depends(get_db)],
     files: list[UploadFile] = File(None),
     file: UploadFile | None = File(None),
@@ -130,7 +105,7 @@ async def upload_documents(
       - Extracts text, performs semantic chunking, and batch-embeds vectors
       - Fully backward compatible with single 'file' and multi 'files' form data
     """
-    await _verify_agent_tenant(agent_id, current_admin.company_id, db)
+    await verify_agent_access(agent_id, current_user, db)
 
     # Collect all provided files
     target_files: list[UploadFile] = []
@@ -252,13 +227,13 @@ async def upload_documents(
 )
 async def list_agent_chunks(
     agent_id: uuid.UUID,
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.KNOWLEDGE_READ))],
     db: Annotated[AsyncSession, Depends(get_db)],
     limit: int = Query(default=50, le=200),
     offset: int = Query(default=0, ge=0),
 ):
-    """Retrieve chunks belonging to the agent (multi-tenant isolated)."""
-    await _verify_agent_tenant(agent_id, current_user.company_id, db)
+    """Retrieve chunks belonging to the agent (multi-tenant & service-scope isolated)."""
+    await verify_agent_access(agent_id, current_user, db)
 
     query = (
         select(KnowledgeChunk)
@@ -279,11 +254,11 @@ async def list_agent_chunks(
 async def delete_chunk(
     agent_id: uuid.UUID,
     chunk_id: uuid.UUID,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.KNOWLEDGE_DELETE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Delete a specific chunk belonging to the agent."""
-    await _verify_agent_tenant(agent_id, current_admin.company_id, db)
+    await verify_agent_access(agent_id, current_user, db)
 
     stmt = delete(KnowledgeChunk).where(
         KnowledgeChunk.id == chunk_id,
@@ -305,12 +280,12 @@ async def delete_chunk(
 )
 async def delete_all_chunks(
     agent_id: uuid.UUID,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.KNOWLEDGE_DELETE))],
     db: Annotated[AsyncSession, Depends(get_db)],
     source: str | None = Query(default=None, description="Optional: delete only chunks from this source document"),
 ):
     """Delete all chunks belonging to an agent or filter by source."""
-    await _verify_agent_tenant(agent_id, current_admin.company_id, db)
+    await verify_agent_access(agent_id, current_user, db)
 
     stmt = delete(KnowledgeChunk).where(KnowledgeChunk.agent_id == agent_id)
     if source:

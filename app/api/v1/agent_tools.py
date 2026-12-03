@@ -18,7 +18,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.deps import get_current_active_user, require_super_admin
+from app.core.deps import require_permissions, verify_service_access
+from app.core.permissions import PermissionCode
 from app.core.security import encrypt_headers
 from app.models.agent import Agent
 from app.models.agent_tool import AgentTool, HttpMethod, ToolActionType
@@ -42,22 +43,8 @@ async def _get_service_agent(
     user: User,
     db: AsyncSession,
 ) -> tuple[Service, Agent]:
-    """Helper to verify tenant ownership and get the Service's Agent."""
-    stmt = (
-        select(Service)
-        .where(
-            Service.id == service_id,
-            Service.company_id == user.company_id,
-        )
-    )
-    result = await db.execute(stmt)
-    service = result.scalar_one_or_none()
-
-    if not service:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Dịch vụ không tồn tại trong tổ chức của bạn.",
-        )
+    """Helper to verify tenant ownership, user's Service Scope, and get the Service's Agent."""
+    service = await verify_service_access(service_id, user, db)
 
     agent_stmt = select(Agent).where(Agent.service_id == service_id)
     agent_res = await db.execute(agent_stmt)
@@ -79,7 +66,7 @@ async def _get_service_agent(
 )
 async def list_agent_tools(
     service_id: uuid.UUID,
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.TOOL_READ))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Retrieve all active and inactive tools configured for the service's Agent."""
@@ -112,7 +99,7 @@ async def list_agent_tools(
 async def create_agent_tool(
     service_id: uuid.UUID,
     payload: AgentToolCreate,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_admin: Annotated[User, Depends(require_permissions(PermissionCode.TOOL_MANAGE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
@@ -176,7 +163,7 @@ async def create_agent_tool(
 async def get_agent_tool(
     service_id: uuid.UUID,
     tool_id: uuid.UUID,
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.TOOL_READ))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Get single tool details by tool_id."""
@@ -208,7 +195,7 @@ async def update_agent_tool(
     service_id: uuid.UUID,
     tool_id: uuid.UUID,
     payload: AgentToolUpdate,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_admin: Annotated[User, Depends(require_permissions(PermissionCode.TOOL_MANAGE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Update configuration of an existing tool."""
@@ -268,7 +255,7 @@ async def update_agent_tool(
 async def delete_agent_tool(
     service_id: uuid.UUID,
     tool_id: uuid.UUID,
-    current_admin: Annotated[User, Depends(require_super_admin)],
+    current_admin: Annotated[User, Depends(require_permissions(PermissionCode.TOOL_MANAGE))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Delete a tool from the Agent."""
@@ -299,7 +286,7 @@ async def test_agent_tool(
     service_id: uuid.UUID,
     tool_id: uuid.UUID,
     payload: AgentToolTestRequest,
-    current_user: Annotated[User, Depends(get_current_active_user)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.TOOL_TEST))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
