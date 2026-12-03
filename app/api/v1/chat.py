@@ -61,6 +61,9 @@ async def _build_authenticated_user_context(
         user = user_res.scalar_one_or_none()
         if not user or not user.is_active:
             return ""
+        token_tv = payload.get("tv")
+        if token_tv is not None and int(token_tv) != int(user.token_version):
+            return ""
 
         comp_res = await db.execute(select(Company).where(Company.id == user.company_id))
         company = comp_res.scalar_one_or_none()

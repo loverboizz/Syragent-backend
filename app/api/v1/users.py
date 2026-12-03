@@ -78,6 +78,32 @@ def _validate_grant_anti_escalation(
             )
 
 
+def _validate_target_manageable(actor: User, target_user: User) -> None:
+    """
+    Prevent a restricted Sub-Admin from modifying, locking, or deleting another Sub-Admin
+    who currently possesses permissions or service scopes outside the actor's own authority.
+    SUPER_ADMIN always passes.
+    """
+    if actor.role == UserRole.SUPER_ADMIN:
+        return
+
+    higher_perms = target_user.permission_codes - actor.permission_codes
+    if higher_perms:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không thể thao tác trên nhân sự sở hữu quyền cao hơn quyền của bạn.",
+        )
+
+    actor_allowed = actor.allowed_service_ids
+    if actor_allowed is not None:
+        target_allowed = target_user.allowed_service_ids
+        if target_allowed is None or not target_allowed.issubset(actor_allowed):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bạn không thể thao tác trên nhân sự có phạm vi dịch vụ rộng hơn phạm vi của bạn.",
+            )
+
+
 async def _validate_company_service_ids(
     company_id: uuid.UUID,
     service_ids: set[uuid.UUID],
@@ -257,6 +283,8 @@ async def update_sub_admin(
             detail="Không thể chỉnh sửa quyền hạn của tài khoản SUPER_ADMIN.",
         )
 
+    _validate_target_manageable(current_admin, target_user)
+
     next_perms = (
         {p.value for p in payload.permissions}
         if payload.permissions is not None
@@ -356,6 +384,8 @@ async def update_user_status(
             detail="Không thể khóa tài khoản SUPER_ADMIN.",
         )
 
+    _validate_target_manageable(current_admin, target_user)
+
     if target_user.is_active and not payload.is_active:
         target_user.token_version += 1
 
@@ -395,6 +425,8 @@ async def delete_sub_admin(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Không thể xóa tài khoản SUPER_ADMIN.",
         )
+
+    _validate_target_manageable(current_admin, target_user)
 
     await db.delete(target_user)
     await db.flush()

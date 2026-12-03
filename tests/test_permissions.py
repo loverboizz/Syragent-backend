@@ -39,7 +39,7 @@ from app.core.permissions import (
 )
 from app.core.security import create_access_token, decode_access_token
 from app.core.deps import require_permissions, user_can_access_service
-from app.api.v1.users import _validate_grant_anti_escalation
+from app.api.v1.users import _validate_grant_anti_escalation, _validate_target_manageable
 from app.models.user import User, UserRole
 from app.models.user_permission import UserPermission, UserServiceScope
 from app.schemas.user import SubAdminCreate, UserResponse
@@ -207,6 +207,41 @@ def test_anti_privilege_escalation():
         raise AssertionError("Expected 403 for out-of-scope service grant")
     except HTTPException as exc:
         assert exc.status_code == 403
+
+    # Target Sub-Admin with higher permissions cannot be locked/deleted by lower Sub-Admin
+    sub_higher = _make_user(
+        role=UserRole.SUB_ADMIN,
+        perms=[PermissionCode.CONVERSATION_READ.value, PermissionCode.TOOL_MANAGE.value],
+        scope_mode=ServiceScopeMode.SELECTED.value,
+        service_ids=[svc_a],
+    )
+    try:
+        _validate_target_manageable(sub_mgr, sub_higher)
+        raise AssertionError("Expected 403 when managing higher-privileged Sub-Admin")
+    except HTTPException as exc:
+        assert exc.status_code == 403
+
+    # Target Sub-Admin with wider scope (ALL) cannot be locked/deleted by SELECTED Sub-Admin
+    sub_wider = _make_user(
+        role=UserRole.SUB_ADMIN,
+        perms=[PermissionCode.CONVERSATION_READ.value],
+        scope_mode=ServiceScopeMode.ALL.value,
+    )
+    try:
+        _validate_target_manageable(sub_mgr, sub_wider)
+        raise AssertionError("Expected 403 when managing wider-scope Sub-Admin")
+    except HTTPException as exc:
+        assert exc.status_code == 403
+
+    # Valid target within actor's permissions & scope passes
+    sub_peer = _make_user(
+        role=UserRole.SUB_ADMIN,
+        perms=[PermissionCode.CONVERSATION_READ.value],
+        scope_mode=ServiceScopeMode.SELECTED.value,
+        service_ids=[svc_a],
+    )
+    _validate_target_manageable(sub_mgr, sub_peer)
+    _validate_target_manageable(super_admin, sub_higher)
 
     print("[PASS] Anti-privilege-escalation safeguards")
 
