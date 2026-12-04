@@ -11,6 +11,7 @@ from app.models.agent import Agent
 from app.models.knowledge_chunk import KnowledgeChunk
 from app.models.conversation import ConversationSession, ChatMessageRecord
 from app.models.agent_tool import AgentTool, HttpMethod, ToolActionType
+from app.models.usage import UsageLog, CompanyQuota, UsageOperationType, QuotaEnforcementMode
 
 __all__ = [
     "Company",
@@ -26,5 +27,9 @@ __all__ = [
     "AgentTool",
     "HttpMethod",
     "ToolActionType",
+    "UsageLog",
+    "CompanyQuota",
+    "UsageOperationType",
+    "QuotaEnforcementMode",
 ]
 

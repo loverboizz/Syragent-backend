@@ -83,6 +83,7 @@ class ServiceResponse(BaseModel):
     service_url: str  # Serialized as plain string for JSON responses
     is_active: bool
     widget_config: dict | None = None
+    monthly_token_limit: int | None = None
     created_at: datetime
     updated_at: datetime
 

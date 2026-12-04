@@ -20,6 +20,7 @@ from app.models.agent import Agent, AITier
 from app.models.agent_tool import AgentTool
 from app.services.tool_executor import execute_tool
 from app.services.tool_validator import validate_arguments
+from app.services.usage_service import estimate_tokens
 
 
 # ---------------------------------------------------------------------------
@@ -33,6 +34,24 @@ class TraceCollector:
         self.query = query
         self.start_time = time.perf_counter()
         self.steps: list[dict[str, Any]] = []
+        self.usage: dict[str, Any] | None = None
+
+    def set_usage(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        is_estimated: bool = False,
+        model_name: str | None = None,
+    ):
+        p_tok = max(0, int(prompt_tokens or 0))
+        c_tok = max(0, int(completion_tokens or 0))
+        self.usage = {
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": p_tok + c_tok,
+            "is_estimated": bool(is_estimated),
+            "model_name": model_name,
+        }
 
     def add_thought(self, model: str, decision: str, thought: str, latency_ms: float):
         self.steps.append({
@@ -87,13 +106,16 @@ class TraceCollector:
     def to_dict(self) -> dict[str, Any]:
         total_latency = round((time.perf_counter() - self.start_time) * 1000, 2)
         tool_count = sum(1 for s in self.steps if s["phase"] == "TOOL_EXECUTION")
-        return {
+        result: dict[str, Any] = {
             "trace_id": self.trace_id,
             "query": self.query,
             "total_latency_ms": total_latency,
             "tool_calls_count": tool_count,
             "steps": self.steps,
         }
+        if self.usage is not None:
+            result["usage"] = self.usage
+        return result
 
     def print_console_summary(self):
         """Prints a human-readable ladder trace to the backend console for developer debugging."""
@@ -195,6 +217,25 @@ async def run_react_agent_gemini(
 
     final_text = ""
     loops = 0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    has_real_usage = False
+
+    def _finalize_usage(answer_text: str):
+        if has_real_usage:
+            trace.set_usage(
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                is_estimated=False,
+                model_name=target_model,
+            )
+        else:
+            trace.set_usage(
+                prompt_tokens=estimate_tokens(f"{system_instruction}\n{query}"),
+                completion_tokens=estimate_tokens(answer_text),
+                is_estimated=True,
+                model_name=target_model,
+            )
 
     async with httpx.AsyncClient(timeout=45.0) as client:
         while loops < max_loops:
@@ -215,13 +256,25 @@ async def run_react_agent_gemini(
 
             if res.status_code != 200:
                 trace.add_thought(target_model, "ERROR", f"Gemini API error {res.status_code}", call_latency)
-                return f"Xin lỗi, hệ thống AI tạm thời gặp sự cố ({res.status_code}).", trace.to_dict()
+                err_msg = f"Xin lỗi, hệ thống AI tạm thời gặp sự cố ({res.status_code})."
+                _finalize_usage(err_msg)
+                return err_msg, trace.to_dict()
 
             res_data = res.json()
+            usage_meta = res_data.get("usageMetadata") or {}
+            step_prompt_tokens = int(usage_meta.get("promptTokenCount") or 0)
+            step_completion_tokens = int(usage_meta.get("candidatesTokenCount") or 0)
+            if step_prompt_tokens > 0 or step_completion_tokens > 0:
+                total_prompt_tokens += step_prompt_tokens
+                total_completion_tokens += step_completion_tokens
+                has_real_usage = True
+
             candidates = res_data.get("candidates", [])
             if not candidates:
                 trace.add_thought(target_model, "NO_OUTPUT", "Không nhận được phản hồi từ AI", call_latency)
-                return "Xin lỗi, hiện tại tôi không thể sinh câu trả lời.", trace.to_dict()
+                no_out_msg = "Xin lỗi, hiện tại tôi không thể sinh câu trả lời."
+                _finalize_usage(no_out_msg)
+                return no_out_msg, trace.to_dict()
 
             content = candidates[0].get("content", {})
             parts = content.get("parts", [])
@@ -299,5 +352,6 @@ async def run_react_agent_gemini(
             trace.add_synthesis(target_model, call_latency, final_text)
             break
 
+    _finalize_usage(final_text)
     trace.print_console_summary()
     return final_text, trace.to_dict()

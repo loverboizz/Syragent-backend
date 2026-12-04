@@ -22,11 +22,13 @@ from app.core.security import decode_access_token
 from app.models.agent import Agent
 from app.models.company import Company
 from app.models.service import Service
+from app.models.usage import UsageOperationType
 from app.models.user import User
 from app.models.conversation import ConversationSession, ChatMessageRecord
 from app.schemas.document import RAGQueryRequest, RAGQueryResponse
 from app.schemas.conversation import VisitorHistoryResponse, ChatMessageResponse
 from app.services.rag_service import answer_rag_query, stream_rag_query
+from app.services.usage_service import check_quota_allowed, record_usage
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
 
@@ -192,6 +194,23 @@ async def chat_with_service_agent(
             sources=[],
         )
 
+    # 3.5. Enforce monthly tenant & per-service quota
+    allowed, quota_reason, _ = await check_quota_allowed(db, service.company_id, service.id)
+    if not allowed:
+        await record_usage(
+            company_id=service.company_id,
+            service_id=service.id,
+            agent_id=agent.id,
+            operation_type=UsageOperationType.CHAT_SYNC.value,
+            llm_provider=agent.llm_provider,
+            model_name=agent.model_name,
+            status="quota_exceeded",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=quota_reason or "Dịch vụ đã vượt quá hạn mức sử dụng AI trong tháng này.",
+        )
+
     # 4. Run RAG Pipeline (with automatic logged-in Syragent user context if token provided)
     user_ctx = await _build_authenticated_user_context(authorization, db)
     enriched_query = f"{user_ctx}{payload.question}" if user_ctx else payload.question
@@ -202,6 +221,9 @@ async def chat_with_service_agent(
             agent=agent,
             service_name=service.name,
             query=enriched_query,
+            company_id=service.company_id,
+            service_id=service.id,
+            operation_type=UsageOperationType.CHAT_SYNC.value,
         )
     except Exception as exc:
         if settings.is_development:
@@ -281,6 +303,23 @@ async def chat_stream_with_service_agent(
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
+        )
+
+    # 3.5. Enforce monthly tenant & per-service quota
+    allowed, quota_reason, _ = await check_quota_allowed(db, service.company_id, service.id)
+    if not allowed:
+        await record_usage(
+            company_id=service.company_id,
+            service_id=service.id,
+            agent_id=agent.id,
+            operation_type=UsageOperationType.CHAT_STREAM.value,
+            llm_provider=agent.llm_provider,
+            model_name=agent.model_name,
+            status="quota_exceeded",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=quota_reason or "Dịch vụ đã vượt quá hạn mức sử dụng AI trong tháng này.",
         )
 
     # 4. Manage Session and Conversation History
@@ -380,6 +419,9 @@ async def chat_stream_with_service_agent(
             query=enriched_query,
             chat_history=chat_history,
             on_complete=save_assistant_reply,
+            company_id=service.company_id,
+            service_id=service.id,
+            operation_type=UsageOperationType.CHAT_STREAM.value,
         ),
         media_type="text/event-stream",
         headers={

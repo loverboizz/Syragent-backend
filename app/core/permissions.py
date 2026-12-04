@@ -61,11 +61,15 @@ class PermissionCode(str, enum.Enum):
     USER_UPDATE = "user:update"
     USER_DELETE = "user:delete"
 
+    # Usage & Quota Analytics
+    USAGE_READ = "usage:read"
+    USAGE_MANAGE = "usage:manage"
+
 
 ALL_PERMISSION_CODES: frozenset[str] = frozenset(p.value for p in PermissionCode)
 
 # Any user having at least one of these permissions needs to list their accessible services
-# (e.g., to populate service dropdowns in Conversations, Knowledge, Widget, Agent, Tools tabs).
+# (e.g., to populate service dropdowns in Conversations, Knowledge, Widget, Agent, Tools, Usage tabs).
 SERVICE_ACCESS_PERMISSIONS: frozenset[str] = frozenset(
     {
         PermissionCode.SERVICE_READ.value,
@@ -86,6 +90,8 @@ SERVICE_ACCESS_PERMISSIONS: frozenset[str] = frozenset(
         PermissionCode.CONVERSATION_READ.value,
         PermissionCode.CONVERSATION_UPDATE.value,
         PermissionCode.CONVERSATION_DELETE.value,
+        PermissionCode.USAGE_READ.value,
+        PermissionCode.USAGE_MANAGE.value,
     }
 )
 
@@ -274,5 +280,20 @@ PERMISSION_CATALOG: list[PermissionCatalogItem] = [
         "module_label": "Phân quyền Nhân sự",
         "label": "Xóa tài khoản Sub-Admin",
         "description": "Xóa vĩnh viễn tài khoản Sub-Admin khỏi công ty",
+    },
+    # 9. Usage & Quota Analytics
+    {
+        "code": PermissionCode.USAGE_READ.value,
+        "module": "usage",
+        "module_label": "Thống kê & Hạn mức (Usage)",
+        "label": "Xem thống kê Usage & Chi phí",
+        "description": "Xem biểu đồ tiêu thụ token, chi phí ước tính, trạng thái hạn mức và nhật ký lượt gọi AI",
+    },
+    {
+        "code": PermissionCode.USAGE_MANAGE.value,
+        "module": "usage",
+        "module_label": "Thống kê & Hạn mức (Usage)",
+        "label": "Cấu hình hạn mức Quota",
+        "description": "Chỉnh sửa hạn mức token/lượt gọi hàng tháng, ngưỡng cảnh báo và chế độ chặn vượt hạn mức",
     },
 ]

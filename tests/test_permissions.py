@@ -2,7 +2,7 @@
 Unit Tests for Syragent Per-User Granular Permissions & Service-Level Scoping.
 
 Verifies:
-  1. Permission Registry integrity (24 codes, catalog completeness, no duplicates)
+  1. Permission Registry integrity (26 codes, catalog completeness, no duplicates)
   2. User effective permissions & service scope properties (SUPER_ADMIN vs SUB_ADMIN)
   3. require_permissions dependency (allow/deny, require_all=True/False, SUPER_ADMIN bypass)
   4. user_can_access_service & anti-privilege-escalation validation
@@ -77,8 +77,8 @@ def test_permission_catalog_integrity():
     catalog_codes = [item["code"] for item in PERMISSION_CATALOG]
     assert len(catalog_codes) == len(set(catalog_codes)), "Duplicate permission codes in catalog"
     assert set(catalog_codes) == ALL_PERMISSION_CODES, "Catalog codes must match PermissionCode enum"
-    assert len(ALL_PERMISSION_CODES) == 24
-    print("[PASS] Permission catalog integrity (24 unique codes)")
+    assert len(ALL_PERMISSION_CODES) == 26
+    print("[PASS] Permission catalog integrity (26 unique codes)")
 
 
 def test_user_effective_permissions_and_scopes():

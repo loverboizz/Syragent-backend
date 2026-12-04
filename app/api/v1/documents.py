@@ -9,6 +9,7 @@ Handles:
   - DELETE /api/v1/agents/{agent_id}/documents        : Wipe all chunks for an Agent
 """
 
+import time
 import uuid
 from typing import Annotated
 
@@ -20,6 +21,7 @@ from app.core.database import get_db
 from app.core.deps import require_permissions, verify_agent_access
 from app.core.permissions import PermissionCode
 from app.models.knowledge_chunk import KnowledgeChunk
+from app.models.usage import UsageOperationType
 from app.models.user import User
 from app.schemas.document import (
     BatchIngestResponse,
@@ -30,6 +32,7 @@ from app.schemas.document import (
 )
 from app.services.document_processor import extract_text_from_file, split_text
 from app.services.embedding import get_embeddings_batch
+from app.services.usage_service import check_quota_allowed, estimate_tokens, record_usage
 
 router = APIRouter(prefix="/agents/{agent_id}/documents", tags=["Knowledge Base"])
 
@@ -52,7 +55,23 @@ async def ingest_text(
       2. Generates 768-d vector embeddings concurrently via Gemini.
       3. Saves to knowledge_chunks with agent_id isolation.
     """
-    await verify_agent_access(agent_id, current_user, db)
+    service, _ = await verify_agent_access(agent_id, current_user, db)
+
+    allowed, quota_reason, _ = await check_quota_allowed(db, service.company_id, service.id)
+    if not allowed:
+        await record_usage(
+            company_id=service.company_id,
+            service_id=service.id,
+            agent_id=agent_id,
+            operation_type=UsageOperationType.EMBEDDING.value,
+            llm_provider="google",
+            model_name="gemini-embedding-001",
+            status="quota_exceeded",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=quota_reason or "Doanh nghiệp đã vượt hạn mức sử dụng AI trong tháng này.",
+        )
 
     # 1. Chunk text
     chunks = split_text(payload.content)
@@ -62,8 +81,40 @@ async def ingest_text(
             detail="Text content is empty or contains only whitespace.",
         )
 
-    # 2. Generate embeddings
-    embeddings = await get_embeddings_batch(chunks)
+    # 2. Generate embeddings & meter usage
+    embed_start = time.perf_counter()
+    estimated_prompt_tokens = sum(estimate_tokens(c) for c in chunks)
+    try:
+        embeddings = await get_embeddings_batch(chunks)
+    except Exception:
+        await record_usage(
+            company_id=service.company_id,
+            service_id=service.id,
+            agent_id=agent_id,
+            operation_type=UsageOperationType.EMBEDDING.value,
+            llm_provider="google",
+            model_name="gemini-embedding-001",
+            prompt_tokens=estimated_prompt_tokens,
+            completion_tokens=0,
+            latency_ms=(time.perf_counter() - embed_start) * 1000,
+            is_estimated=True,
+            status="error",
+        )
+        raise
+
+    await record_usage(
+        company_id=service.company_id,
+        service_id=service.id,
+        agent_id=agent_id,
+        operation_type=UsageOperationType.EMBEDDING.value,
+        llm_provider="google",
+        model_name="gemini-embedding-001",
+        prompt_tokens=estimated_prompt_tokens,
+        completion_tokens=0,
+        latency_ms=(time.perf_counter() - embed_start) * 1000,
+        is_estimated=True,
+        status="success",
+    )
 
     # 3. Store chunks
     for idx, (chunk_text, vector) in enumerate(zip(chunks, embeddings)):
@@ -105,7 +156,23 @@ async def upload_documents(
       - Extracts text, performs semantic chunking, and batch-embeds vectors
       - Fully backward compatible with single 'file' and multi 'files' form data
     """
-    await verify_agent_access(agent_id, current_user, db)
+    service, _ = await verify_agent_access(agent_id, current_user, db)
+
+    allowed, quota_reason, _ = await check_quota_allowed(db, service.company_id, service.id)
+    if not allowed:
+        await record_usage(
+            company_id=service.company_id,
+            service_id=service.id,
+            agent_id=agent_id,
+            operation_type=UsageOperationType.EMBEDDING.value,
+            llm_provider="google",
+            model_name="gemini-embedding-001",
+            status="quota_exceeded",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=quota_reason or "Doanh nghiệp đã vượt hạn mức sử dụng AI trong tháng này.",
+        )
 
     # Collect all provided files
     target_files: list[UploadFile] = []
@@ -190,8 +257,40 @@ async def upload_documents(
             detail="None of the uploaded files could be parsed or chunked.",
         )
 
-    # Batch embed all chunks across all files
-    embeddings = await get_embeddings_batch(all_chunks_to_embed)
+    # Batch embed all chunks across all files & meter usage
+    embed_start = time.perf_counter()
+    estimated_prompt_tokens = sum(estimate_tokens(c) for c in all_chunks_to_embed)
+    try:
+        embeddings = await get_embeddings_batch(all_chunks_to_embed)
+    except Exception:
+        await record_usage(
+            company_id=service.company_id,
+            service_id=service.id,
+            agent_id=agent_id,
+            operation_type=UsageOperationType.EMBEDDING.value,
+            llm_provider="google",
+            model_name="gemini-embedding-001",
+            prompt_tokens=estimated_prompt_tokens,
+            completion_tokens=0,
+            latency_ms=(time.perf_counter() - embed_start) * 1000,
+            is_estimated=True,
+            status="error",
+        )
+        raise
+
+    await record_usage(
+        company_id=service.company_id,
+        service_id=service.id,
+        agent_id=agent_id,
+        operation_type=UsageOperationType.EMBEDDING.value,
+        llm_provider="google",
+        model_name="gemini-embedding-001",
+        prompt_tokens=estimated_prompt_tokens,
+        completion_tokens=0,
+        latency_ms=(time.perf_counter() - embed_start) * 1000,
+        is_estimated=True,
+        status="success",
+    )
 
     # Save all chunks to database
     for chunk_text, vector, (filename, chunk_idx) in zip(

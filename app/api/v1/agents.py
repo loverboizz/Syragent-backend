@@ -23,10 +23,12 @@ from app.core.deps import (
 )
 from app.core.permissions import PermissionCode
 from app.models.agent import Agent, AITier
+from app.models.usage import UsageOperationType
 from app.models.user import User
 from app.schemas.agent import AgentCreate, AgentResponse, AgentUpdate
 from app.schemas.document import RAGQueryRequest, RAGQueryResponse
 from app.services.rag_service import answer_rag_query
+from app.services.usage_service import check_quota_allowed, record_usage
 
 router = APIRouter(prefix="/agents", tags=["Agents"])
 
@@ -209,12 +211,32 @@ async def test_chat_with_agent(
     directly inside the Admin Dashboard without origin whitelist restrictions.
     """
     service, agent = await verify_agent_access(agent_id, current_user, db)
+
+    allowed, quota_reason, _ = await check_quota_allowed(db, service.company_id, service.id)
+    if not allowed:
+        await record_usage(
+            company_id=service.company_id,
+            service_id=service.id,
+            agent_id=agent.id,
+            operation_type=UsageOperationType.PLAYGROUND.value,
+            llm_provider=agent.llm_provider,
+            model_name=agent.model_name,
+            status="quota_exceeded",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=quota_reason or "Doanh nghiệp đã vượt hạn mức sử dụng AI trong tháng này.",
+        )
+
     try:
         answer, sources, trace_dict = await answer_rag_query(
             db=db,
             agent=agent,
             service_name=service.name,
             query=payload.question,
+            company_id=service.company_id,
+            service_id=service.id,
+            operation_type=UsageOperationType.PLAYGROUND.value,
         )
         return RAGQueryResponse(
             answer=answer,

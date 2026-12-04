@@ -9,6 +9,7 @@ Handles:
 """
 
 import json
+import time
 import uuid
 from typing import Any, AsyncIterator
 import httpx
@@ -19,8 +20,10 @@ from app.core.config import settings
 from app.models.agent import Agent
 from app.models.agent_tool import AgentTool
 from app.models.knowledge_chunk import KnowledgeChunk
+from app.models.usage import UsageOperationType
 from app.services.embedding import get_embedding
 from app.services.agent_runner import TraceCollector, run_react_agent_gemini
+from app.services.usage_service import estimate_tokens, record_usage
 
 
 # ---------------------------------------------------------------------------
@@ -64,8 +67,8 @@ async def _call_gemini_generate(
     api_key: str,
     model_name: str,
     prompt: str,
-) -> str:
-    """Call Google Gemini generateContent API."""
+) -> tuple[str, dict[str, Any]]:
+    """Call Google Gemini generateContent API and extract token usage metadata."""
     target_model = model_name or "gemini-3.6-flash"
     if target_model.startswith("models/"):
         target_model = target_model[len("models/"):]
@@ -86,7 +89,6 @@ async def _call_gemini_generate(
         ],
         "generationConfig": {
             "temperature": 0.3,
-            "maxOutputTokens": 1024,
             "maxOutputTokens": 4096,
         }
     }
@@ -96,11 +98,26 @@ async def _call_gemini_generate(
         if res.status_code != 200:
             raise RuntimeError(f"Gemini API Error ({res.status_code}): {res.text}")
         data = res.json()
+        usage_meta = data.get("usageMetadata") or {}
+        p_tok = int(usage_meta.get("promptTokenCount") or 0)
+        c_tok = int(usage_meta.get("candidatesTokenCount") or 0)
+
         candidates = data.get("candidates", [])
         if not candidates:
-            return "Xin lỗi, hiện tại tôi không thể sinh câu trả lời. Vui lòng thử lại sau."
-        parts = candidates[0].get("content", {}).get("parts", [])
-        return "".join(p.get("text", "") for p in parts).strip()
+            answer = "Xin lỗi, hiện tại tôi không thể sinh câu trả lời. Vui lòng thử lại sau."
+        else:
+            parts = candidates[0].get("content", {}).get("parts", [])
+            answer = "".join(p.get("text", "") for p in parts).strip()
+
+        if p_tok > 0 or c_tok > 0:
+            usage = {"prompt_tokens": p_tok, "completion_tokens": c_tok, "is_estimated": False}
+        else:
+            usage = {
+                "prompt_tokens": estimate_tokens(prompt),
+                "completion_tokens": estimate_tokens(answer),
+                "is_estimated": True,
+            }
+        return answer, usage
 
 
 async def _call_openai_generate(
@@ -108,8 +125,8 @@ async def _call_openai_generate(
     model_name: str,
     prompt: str,
     base_url: str = "https://api.openai.com/v1/chat/completions",
-) -> str:
-    """Call OpenAI or OpenAI-compatible (DeepSeek / Groq) Chat Completions API."""
+) -> tuple[str, dict[str, Any]]:
+    """Call OpenAI or OpenAI-compatible (OpenRouter / DeepSeek / Groq) Chat Completions API."""
     target_model = model_name if model_name else "gpt-4o-mini"
     url = base_url
 
@@ -132,18 +149,33 @@ async def _call_openai_generate(
         if res.status_code != 200:
             raise RuntimeError(f"LLM API Error ({res.status_code}): {res.text}")
         data = res.json()
+        usage_raw = data.get("usage") or {}
+        p_tok = int(usage_raw.get("prompt_tokens") or 0)
+        c_tok = int(usage_raw.get("completion_tokens") or 0)
+
         choices = data.get("choices", [])
         if not choices:
-            return "Xin lỗi, hiện tại không thể kết nối tới mô hình AI."
-        return choices[0].get("message", {}).get("content", "").strip()
+            answer = "Xin lỗi, hiện tại không thể kết nối tới mô hình AI."
+        else:
+            answer = choices[0].get("message", {}).get("content", "").strip()
+
+        if p_tok > 0 or c_tok > 0:
+            usage = {"prompt_tokens": p_tok, "completion_tokens": c_tok, "is_estimated": False}
+        else:
+            usage = {
+                "prompt_tokens": estimate_tokens(prompt),
+                "completion_tokens": estimate_tokens(answer),
+                "is_estimated": True,
+            }
+        return answer, usage
 
 
 async def _call_anthropic_generate(
     api_key: str,
     model_name: str,
     prompt: str,
-) -> str:
-    """Call Anthropic Claude Messages API."""
+) -> tuple[str, dict[str, Any]]:
+    """Call Anthropic Claude Messages API and extract token usage."""
     target_model = model_name if model_name else "claude-3-5-sonnet-latest"
     url = "https://api.anthropic.com/v1/messages"
 
@@ -167,14 +199,29 @@ async def _call_anthropic_generate(
         if res.status_code != 200:
             raise RuntimeError(f"Anthropic API Error ({res.status_code}): {res.text}")
         data = res.json()
+        usage_raw = data.get("usage") or {}
+        p_tok = int(usage_raw.get("input_tokens") or 0)
+        c_tok = int(usage_raw.get("output_tokens") or 0)
+
         content_blocks = data.get("content", [])
-        return "".join(b.get("text", "") for b in content_blocks if b.get("type") == "text").strip()
+        answer = "".join(b.get("text", "") for b in content_blocks if b.get("type") == "text").strip()
+
+        if p_tok > 0 or c_tok > 0:
+            usage = {"prompt_tokens": p_tok, "completion_tokens": c_tok, "is_estimated": False}
+        else:
+            usage = {
+                "prompt_tokens": estimate_tokens(prompt),
+                "completion_tokens": estimate_tokens(answer),
+                "is_estimated": True,
+            }
+        return answer, usage
 
 
 async def _call_gemini_stream(
     api_key: str,
     model_name: str,
     prompt: str,
+    usage_out: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """Call Google Gemini streamGenerateContent API via SSE."""
     target_model = model_name or "gemini-3.6-flash"
@@ -218,6 +265,14 @@ async def _call_gemini_stream(
                     continue
                 try:
                     chunk = json.loads(json_str)
+                    if usage_out is not None and isinstance(chunk.get("usageMetadata"), dict):
+                        um = chunk["usageMetadata"]
+                        p_tok = int(um.get("promptTokenCount") or 0)
+                        c_tok = int(um.get("candidatesTokenCount") or 0)
+                        if p_tok > 0 or c_tok > 0:
+                            usage_out["prompt_tokens"] = p_tok
+                            usage_out["completion_tokens"] = c_tok
+                            usage_out["is_estimated"] = False
                     candidates = chunk.get("candidates", [])
                     if candidates:
                         parts = candidates[0].get("content", {}).get("parts", [])
@@ -234,8 +289,9 @@ async def _call_openai_stream(
     model_name: str,
     prompt: str,
     base_url: str = "https://api.openai.com/v1/chat/completions",
+    usage_out: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
-    """Call OpenAI or OpenAI-compatible (DeepSeek / Groq) API with streaming enabled."""
+    """Call OpenAI or OpenAI-compatible (OpenRouter / DeepSeek / Groq) API with streaming enabled."""
     target_model = model_name if model_name else "gpt-4o-mini"
     url = base_url
 
@@ -247,6 +303,7 @@ async def _call_openai_stream(
         "temperature": 0.3,
         "max_tokens": 2048,
         "stream": True,
+        "stream_options": {"include_usage": True},
     }
 
     headers = {
@@ -271,6 +328,15 @@ async def _call_openai_stream(
                     break
                 try:
                     chunk = json.loads(data_str)
+                    # Final usage chunk may have empty choices array, so inspect usage first
+                    if usage_out is not None and isinstance(chunk.get("usage"), dict):
+                        u = chunk["usage"]
+                        p_tok = int(u.get("prompt_tokens") or 0)
+                        c_tok = int(u.get("completion_tokens") or 0)
+                        if p_tok > 0 or c_tok > 0:
+                            usage_out["prompt_tokens"] = p_tok
+                            usage_out["completion_tokens"] = c_tok
+                            usage_out["is_estimated"] = False
                     choices = chunk.get("choices", [])
                     if choices:
                         delta = choices[0].get("delta", {})
@@ -285,6 +351,7 @@ async def _call_anthropic_stream(
     api_key: str,
     model_name: str,
     prompt: str,
+    usage_out: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """Call Anthropic Claude Messages API with SSE streaming."""
     target_model = model_name if model_name else "claude-3-5-sonnet-latest"
@@ -321,7 +388,19 @@ async def _call_anthropic_stream(
                 data_str = line[6:].strip()
                 try:
                     chunk = json.loads(data_str)
-                    if chunk.get("type") == "content_block_delta":
+                    event_type = chunk.get("type")
+                    if usage_out is not None:
+                        if event_type == "message_start":
+                            in_tok = int(chunk.get("message", {}).get("usage", {}).get("input_tokens") or 0)
+                            if in_tok > 0:
+                                usage_out["prompt_tokens"] = in_tok
+                                usage_out["is_estimated"] = False
+                        elif event_type == "message_delta":
+                            out_tok = int(chunk.get("usage", {}).get("output_tokens") or 0)
+                            if out_tok > 0:
+                                usage_out["completion_tokens"] = out_tok
+                                usage_out["is_estimated"] = False
+                    if event_type == "content_block_delta":
                         delta = chunk.get("delta", {})
                         text = delta.get("text", "")
                         if text:
@@ -454,6 +533,9 @@ async def answer_rag_query(
     query: str,
     top_k: int = 4,
     chat_history: list[dict] | None = None,
+    company_id: uuid.UUID | None = None,
+    service_id: uuid.UUID | None = None,
+    operation_type: str = UsageOperationType.CHAT_SYNC.value,
 ) -> tuple[str, list[str], dict[str, Any]]:
     """
     Execute full ReAct / RAG pipeline on Syragent Managed AI:
@@ -461,8 +543,11 @@ async def answer_rag_query(
       2. Fetch active tools configured for the Agent
       3. Format grounding prompt with chat history
       4. Execute ReAct reasoning loop (with tool execution & tracing if tools exist)
-      5. Returns (answer, list_of_cited_sources, trace_dict)
+      5. Persist token & cost telemetry to `usage_logs`
+      6. Returns (answer, list_of_cited_sources, trace_dict)
     """
+    start_ts = time.perf_counter()
+
     # 1. Retrieve relevant chunks
     chunks = await search_relevant_chunks(
         db=db,
@@ -500,58 +585,140 @@ async def answer_rag_query(
     if tools:
         gemini_key = settings.GOOGLE_API_KEY or api_key
         react_model = model_name if provider == "google" else "models/gemini-3.6-flash"
-        answer, trace_dict = await run_react_agent_gemini(
-            api_key=gemini_key,
-            model_name=react_model,
-            system_instruction=prompt,
-            query=query,
-            tools=tools,
-            trace=trace,
-        )
+        try:
+            answer, trace_dict = await run_react_agent_gemini(
+                api_key=gemini_key,
+                model_name=react_model,
+                system_instruction=prompt,
+                query=query,
+                tools=tools,
+                trace=trace,
+            )
+        except Exception:
+            if company_id is not None:
+                await record_usage(
+                    company_id=company_id,
+                    service_id=service_id,
+                    agent_id=agent.id,
+                    operation_type=operation_type,
+                    llm_provider="google",
+                    model_name=react_model,
+                    prompt_tokens=estimate_tokens(prompt),
+                    completion_tokens=0,
+                    latency_ms=(time.perf_counter() - start_ts) * 1000,
+                    is_estimated=True,
+                    status="error",
+                )
+            raise
+
+        if company_id is not None:
+            usage_info = trace_dict.get("usage") or {}
+            effective_op = (
+                operation_type
+                if operation_type == UsageOperationType.PLAYGROUND.value
+                else (
+                    UsageOperationType.REACT_AGENT.value
+                    if trace_dict.get("tool_calls_count", 0) > 0
+                    else operation_type
+                )
+            )
+            await record_usage(
+                company_id=company_id,
+                service_id=service_id,
+                agent_id=agent.id,
+                operation_type=effective_op,
+                llm_provider="google",
+                model_name=react_model,
+                prompt_tokens=usage_info.get("prompt_tokens", estimate_tokens(prompt)),
+                completion_tokens=usage_info.get("completion_tokens", estimate_tokens(answer)),
+                latency_ms=trace_dict.get("total_latency_ms") or ((time.perf_counter() - start_ts) * 1000),
+                is_estimated=usage_info.get("is_estimated", True),
+                status="success",
+            )
         return answer, sources, trace_dict
 
     # 6. Standard Generation by Managed Provider
-    if provider == "openai":
-        answer = await _call_openai_generate(
-            api_key=api_key,
+    try:
+        if provider == "openai":
+            answer, usage_info = await _call_openai_generate(
+                api_key=api_key,
+                model_name=model_name,
+                prompt=prompt,
+            )
+        elif provider == "openrouter":
+            answer, usage_info = await _call_openai_generate(
+                api_key=api_key,
+                model_name=model_name,
+                prompt=prompt,
+                base_url="https://openrouter.ai/api/v1/chat/completions",
+            )
+        elif provider == "deepseek":
+            answer, usage_info = await _call_openai_generate(
+                api_key=api_key,
+                model_name=model_name,
+                prompt=prompt,
+                base_url="https://api.deepseek.com/v1/chat/completions",
+            )
+        elif provider == "groq":
+            answer, usage_info = await _call_openai_generate(
+                api_key=api_key,
+                model_name=model_name,
+                prompt=prompt,
+                base_url="https://api.groq.com/openai/v1/chat/completions",
+            )
+        elif provider == "anthropic":
+            answer, usage_info = await _call_anthropic_generate(
+                api_key=api_key,
+                model_name=model_name,
+                prompt=prompt,
+            )
+        else:
+            answer, usage_info = await _call_gemini_generate(
+                api_key=api_key,
+                model_name=model_name,
+                prompt=prompt,
+            )
+    except Exception:
+        if company_id is not None:
+            await record_usage(
+                company_id=company_id,
+                service_id=service_id,
+                agent_id=agent.id,
+                operation_type=operation_type,
+                llm_provider=provider,
+                model_name=model_name,
+                prompt_tokens=estimate_tokens(prompt),
+                completion_tokens=0,
+                latency_ms=(time.perf_counter() - start_ts) * 1000,
+                is_estimated=True,
+                status="error",
+            )
+        raise
+
+    total_latency_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+    trace.add_synthesis(model_name, total_latency_ms, answer)
+    trace.set_usage(
+        prompt_tokens=usage_info["prompt_tokens"],
+        completion_tokens=usage_info["completion_tokens"],
+        is_estimated=usage_info["is_estimated"],
+        model_name=model_name,
+    )
+
+    if company_id is not None:
+        await record_usage(
+            company_id=company_id,
+            service_id=service_id,
+            agent_id=agent.id,
+            operation_type=operation_type,
+            llm_provider=provider,
             model_name=model_name,
-            prompt=prompt,
-        )
-    elif provider == "openrouter":
-        answer = await _call_openai_generate(
-            api_key=api_key,
-            model_name=model_name,
-            prompt=prompt,
-            base_url="https://openrouter.ai/api/v1/chat/completions",
-        )
-    elif provider == "deepseek":
-        answer = await _call_openai_generate(
-            api_key=api_key,
-            model_name=model_name,
-            prompt=prompt,
-            base_url="https://api.deepseek.com/v1/chat/completions",
-        )
-    elif provider == "groq":
-        answer = await _call_openai_generate(
-            api_key=api_key,
-            model_name=model_name,
-            prompt=prompt,
-            base_url="https://api.groq.com/openai/v1/chat/completions",
-        )
-    elif provider == "anthropic":
-        answer = await _call_anthropic_generate(
-            api_key=api_key,
-            model_name=model_name,
-            prompt=prompt,
-        )
-    else:
-        answer = await _call_gemini_generate(
-            api_key=api_key,
-            model_name=model_name,
-            prompt=prompt,
+            prompt_tokens=usage_info["prompt_tokens"],
+            completion_tokens=usage_info["completion_tokens"],
+            latency_ms=total_latency_ms,
+            is_estimated=usage_info["is_estimated"],
+            status="success",
         )
 
-    trace.add_synthesis(model_name, 0.0, answer)
     return answer, sources, trace.to_dict()
 
 
@@ -563,11 +730,19 @@ async def stream_rag_query(
     top_k: int = 4,
     chat_history: list[dict] | None = None,
     on_complete: Any = None,
+    company_id: uuid.UUID | None = None,
+    service_id: uuid.UUID | None = None,
+    operation_type: str = UsageOperationType.CHAT_STREAM.value,
 ) -> AsyncIterator[str]:
     """
     Execute RAG / ReAct pipeline with real-time SSE streaming via Syragent Managed AI.
     If Agent uses custom tools, executes ReAct loop and streams the synthesized response.
     """
+    start_ts = time.perf_counter()
+    resolved_provider = (agent.llm_provider or "google").lower().strip()
+    resolved_model = (agent.model_name or "models/gemini-3.6-flash").strip()
+    prompt_for_fallback = query
+
     try:
         # 1. Retrieve relevant chunks
         chunks = await search_relevant_chunks(
@@ -592,7 +767,7 @@ async def stream_rag_query(
         )
         tools = list((await db.execute(tool_stmt)).scalars().all())
 
-        # If tools are configured, run ReAct loop to allow tool execution
+        # If tools are configured, run ReAct loop to allow tool execution (metering handled inside answer_rag_query)
         if tools:
             answer, sources, trace_dict = await answer_rag_query(
                 db=db,
@@ -601,6 +776,9 @@ async def stream_rag_query(
                 query=query,
                 top_k=top_k,
                 chat_history=chat_history,
+                company_id=company_id,
+                service_id=service_id,
+                operation_type=operation_type,
             )
 
             words = answer.split(" ")
@@ -624,15 +802,21 @@ async def stream_rag_query(
             chunks=chunks,
             chat_history=chat_history,
         )
+        prompt_for_fallback = prompt
 
         provider, model_name, api_key = _resolve_managed_provider_and_key(agent)
+        resolved_provider = provider
+        resolved_model = model_name
+
         full_answer_parts: list[str] = []
+        usage_out: dict[str, Any] = {}
 
         if provider == "openai":
             stream_iter = _call_openai_stream(
                 api_key=api_key,
                 model_name=model_name,
                 prompt=prompt,
+                usage_out=usage_out,
             )
         elif provider == "openrouter":
             stream_iter = _call_openai_stream(
@@ -640,6 +824,7 @@ async def stream_rag_query(
                 model_name=model_name,
                 prompt=prompt,
                 base_url="https://openrouter.ai/api/v1/chat/completions",
+                usage_out=usage_out,
             )
         elif provider == "deepseek":
             stream_iter = _call_openai_stream(
@@ -647,6 +832,7 @@ async def stream_rag_query(
                 model_name=model_name,
                 prompt=prompt,
                 base_url="https://api.deepseek.com/v1/chat/completions",
+                usage_out=usage_out,
             )
         elif provider == "groq":
             stream_iter = _call_openai_stream(
@@ -654,18 +840,21 @@ async def stream_rag_query(
                 model_name=model_name,
                 prompt=prompt,
                 base_url="https://api.groq.com/openai/v1/chat/completions",
+                usage_out=usage_out,
             )
         elif provider == "anthropic":
             stream_iter = _call_anthropic_stream(
                 api_key=api_key,
                 model_name=model_name,
                 prompt=prompt,
+                usage_out=usage_out,
             )
         else:
             stream_iter = _call_gemini_stream(
                 api_key=api_key,
                 model_name=model_name,
                 prompt=prompt,
+                usage_out=usage_out,
             )
 
         async for token in stream_iter:
@@ -673,6 +862,32 @@ async def stream_rag_query(
             yield f"data: {json.dumps({'type': 'token', 'token': token}, ensure_ascii=False)}\n\n"
 
         completed_answer = "".join(full_answer_parts).strip()
+        total_latency_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+
+        if company_id is not None:
+            p_tok = int(usage_out.get("prompt_tokens") or 0)
+            c_tok = int(usage_out.get("completion_tokens") or 0)
+            if p_tok > 0 or c_tok > 0:
+                is_est = bool(usage_out.get("is_estimated", False))
+            else:
+                p_tok = estimate_tokens(prompt)
+                c_tok = estimate_tokens(completed_answer)
+                is_est = True
+
+            await record_usage(
+                company_id=company_id,
+                service_id=service_id,
+                agent_id=agent.id,
+                operation_type=operation_type,
+                llm_provider=resolved_provider,
+                model_name=resolved_model,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                latency_ms=total_latency_ms,
+                is_estimated=is_est,
+                status="success",
+            )
+
         if on_complete and callable(on_complete):
             try:
                 await on_complete(completed_answer, sources, None)
@@ -682,6 +897,20 @@ async def stream_rag_query(
         yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
 
     except Exception as exc:
+        if company_id is not None:
+            await record_usage(
+                company_id=company_id,
+                service_id=service_id,
+                agent_id=agent.id,
+                operation_type=operation_type,
+                llm_provider=resolved_provider,
+                model_name=resolved_model,
+                prompt_tokens=estimate_tokens(prompt_for_fallback),
+                completion_tokens=0,
+                latency_ms=(time.perf_counter() - start_ts) * 1000,
+                is_estimated=True,
+                status="error",
+            )
         yield f"data: {json.dumps({'type': 'error', 'error': str(exc)}, ensure_ascii=False)}\n\n"
 
 

@@ -9,7 +9,7 @@ Each Service has a dedicated AI Agent (1-to-1).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import String, Boolean, DateTime, ForeignKey, func
+from sqlalchemy import BigInteger, String, Boolean, DateTime, ForeignKey, func
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -62,6 +62,12 @@ class Service(Base):
         nullable=True,
         default=dict,
         comment="Custom widget appearance, colors, greeting, avatar and starter prompts",
+    )
+    monthly_token_limit: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        default=None,
+        comment="Optional per-service monthly token limit (NULL = inherit company quota)",
     )
 
     # --- Timestamps ---
