@@ -328,24 +328,30 @@ async def update_sub_admin(
     # Sync permissions if provided
     if payload.permissions is not None:
         await db.execute(
-            delete(UserPermission).where(UserPermission.user_id == target_user.id)
+            delete(UserPermission)
+            .where(UserPermission.user_id == user_id)
+            .execution_options(synchronize_session=False)
         )
+        db.expire(target_user, ["user_permissions"])
         for code in sorted(next_perms):
-            db.add(UserPermission(user_id=target_user.id, permission_code=code))
+            db.add(UserPermission(user_id=user_id, permission_code=code))
 
     # Sync service scopes if mode or service_ids changed
     if payload.service_scope_mode is not None or payload.service_ids is not None:
         target_user.service_scope_mode = next_scope_mode.value
         await db.execute(
-            delete(UserServiceScope).where(UserServiceScope.user_id == target_user.id)
+            delete(UserServiceScope)
+            .where(UserServiceScope.user_id == user_id)
+            .execution_options(synchronize_session=False)
         )
+        db.expire(target_user, ["service_scopes"])
         if next_scope_mode == ServiceScopeMode.SELECTED:
             for sid in sorted(next_service_ids):
-                db.add(UserServiceScope(user_id=target_user.id, service_id=sid))
+                db.add(UserServiceScope(user_id=user_id, service_id=sid))
 
     await db.flush()
     db.expire(target_user)
-    reloaded = await _load_user_with_access(target_user.id, current_admin.company_id, db)
+    reloaded = await _load_user_with_access(user_id, current_admin.company_id, db)
     return UserResponse.from_user(reloaded)
 
 
@@ -391,9 +397,10 @@ async def update_user_status(
 
     target_user.is_active = payload.is_active
     await db.flush()
-    await db.refresh(target_user)
+    db.expire(target_user)
+    reloaded = await _load_user_with_access(user_id, current_admin.company_id, db)
 
-    return UserResponse.from_user(target_user)
+    return UserResponse.from_user(reloaded)
 
 
 @router.delete(
