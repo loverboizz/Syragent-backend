@@ -1,12 +1,13 @@
 """
-Agent Runner Service (ReAct Orchestrator & Tracing).
+Agent Runner Service (Multi-Model ReAct Orchestrator & Tracing).
 
 Implements:
-  1. ReAct Loop (Reasoning -> Action -> Observation -> Final Synthesis)
-  2. Dynamic Tool Registry for Gemini and OpenAI
-  3. Pre-execution Validation (Slot filling & JSON Schema)
-  4. Action Gateway integration with 6.0s timeout & 4KB cap
-  5. Console & Database Tracing (Observability)
+  1. Multi-Model ReAct Loop (Google Gemini native + OpenAI-compatible: DeepSeek, GPT-4o, OpenRouter, Groq)
+  2. Native systemInstruction / system role separation (anti prompt-injection, no duplicate query)
+  3. Parallel multi-tool-call execution in a single reasoning step
+  4. Guaranteed Final Synthesis when `max_loops` is reached (never returns empty answer)
+  5. Pre-execution JSON Schema Validation & Action Gateway integration (6.0s timeout, 4KB cap)
+  6. Real token metering accumulation & execution tracing
 """
 
 import json
@@ -16,11 +17,22 @@ from typing import Any
 
 import httpx
 
-from app.models.agent import Agent, AITier
 from app.models.agent_tool import AgentTool
 from app.services.tool_executor import execute_tool
 from app.services.tool_validator import validate_arguments
 from app.services.usage_service import estimate_tokens
+
+
+class GeminiGeoBlockedError(RuntimeError):
+    """Raised when Google Gemini direct endpoint rejects the server IP with geo-restriction."""
+
+
+def is_gemini_geo_blocked(status_code: int, body_text: str) -> bool:
+    """Detect Google Gemini 400 FAILED_PRECONDITION location restriction."""
+    if status_code != 400:
+        return False
+    lower = (body_text or "").lower()
+    return "user location is not supported" in lower or "failed_precondition" in lower
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +140,7 @@ class TraceCollector:
             phase = s["phase"]
             idx = s["step_index"]
             if phase == "REASONING":
-                print(f" ├─ [{idx}. THOUGHT]: {s.get('decision')} | {s.get('thought')[:80]} ({s.get('latency_ms')}ms)")
+                print(f" ├─ [{idx}. THOUGHT]: {s.get('decision')} | {str(s.get('thought', ''))[:80]} ({s.get('latency_ms')}ms)")
             elif phase == "VALIDATION":
                 status_str = "PASSED" if s.get("passed") else f"FAILED ({s.get('error')})"
                 print(f" ├─ [{idx}. VALIDATION]: Tool '{s.get('tool_name')}' -> {status_str}")
@@ -157,7 +169,7 @@ def format_tools_for_gemini(tools: list[AgentTool]) -> list[dict[str, Any]]:
 
 
 def format_tools_for_openai(tools: list[AgentTool]) -> list[dict[str, Any]]:
-    """Format tools into OpenAI tools parameter format."""
+    """Format tools into OpenAI-compatible tools parameter format."""
     openai_tools = []
     for t in tools:
         openai_tools.append({
@@ -171,8 +183,38 @@ def format_tools_for_openai(tools: list[AgentTool]) -> list[dict[str, Any]]:
     return openai_tools
 
 
+async def _run_single_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    tool_map: dict[str, AgentTool],
+    trace: TraceCollector,
+) -> Any:
+    """Validate arguments and execute a single tool through the Action Gateway."""
+    tool = tool_map.get(tool_name)
+    if not tool:
+        trace.add_validation(tool_name, False, "Tool not in registry")
+        return {"error": f"Công cụ '{tool_name}' không tồn tại hoặc đã bị vô hiệu hóa."}
+
+    valid, val_err = validate_arguments(tool.parameters_schema, arguments)
+    trace.add_validation(tool_name, valid, val_err)
+    if not valid:
+        return {"error": f"Lỗi tham số: {val_err}. Vui lòng tự sửa lại tham số hoặc hỏi lại khách."}
+
+    exec_res = await execute_tool(tool, arguments, timeout=6.0)
+    trace.add_tool_call(
+        tool_name=tool.name,
+        endpoint=tool.endpoint_url,
+        method=tool.http_method.value if hasattr(tool.http_method, "value") else str(tool.http_method),
+        status_code=exec_res["status_code"],
+        latency_ms=exec_res["latency_ms"],
+        payload=exec_res["data"],
+        error=exec_res["error"],
+    )
+    return exec_res["data"] if exec_res["success"] else {"error": exec_res["error"]}
+
+
 # ---------------------------------------------------------------------------
-# ReAct Execution Core (Gemini implementation)
+# ReAct Execution Core 1: Google Gemini Native API
 # ---------------------------------------------------------------------------
 async def run_react_agent_gemini(
     api_key: str,
@@ -182,16 +224,15 @@ async def run_react_agent_gemini(
     tools: list[AgentTool],
     trace: TraceCollector | None = None,
     max_loops: int = 3,
+    messages: list[dict[str, str]] | None = None,
+    temperature: float = 0.3,
 ) -> tuple[str, dict[str, Any]]:
     """
-    Executes ReAct reasoning loop with Google Gemini API:
-      1. Send conversation + tool declarations
-      2. If Gemini requests function call:
-           - Validate arguments
-           - Execute tool via Action Gateway
-           - Add Observation to conversation
-           - Loop again
-      3. Return final answer and trace dict.
+    Executes ReAct reasoning loop with Google Gemini API using native systemInstruction:
+      - Supports multi-turn conversation history (`messages`)
+      - Executes ALL parallel functionCall parts returned in a turn
+      - Guarantees a final synthesis call if `max_loops` is reached
+      - Raises `GeminiGeoBlockedError` on 400 location restriction for automatic fallback
     """
     if trace is None:
         trace = TraceCollector(query=query)
@@ -201,25 +242,41 @@ async def run_react_agent_gemini(
         target_model = target_model[len("models/"):]
     if target_model in ["gemini-1.5-flash", "gemini-2.5-flash", "gemini-flash"]:
         target_model = "gemini-3.6-flash"
+    elif target_model in ["gemini-1.5-pro", "gemini-2.5-pro", "gemini-pro"]:
+        target_model = "gemini-3.1-pro-preview"
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={api_key}"
 
     tool_map = {t.name: t for t in tools}
     gemini_tools = format_tools_for_gemini(tools)
+    safe_temp = max(0.0, min(1.0, float(temperature if temperature is not None else 0.3)))
 
-    # Initial conversation content
-    contents: list[dict[str, Any]] = [
-        {
-            "role": "user",
-            "parts": [{"text": f"{system_instruction}\n\nCÂU HỎI CỦA KHÁCH: {query}"}],
-        }
-    ]
+    # Build clean multi-turn contents (system instruction sent natively via systemInstruction)
+    contents: list[dict[str, Any]] = []
+    if messages:
+        for m in messages:
+            role = "model" if m.get("role") == "assistant" else "user"
+            text_val = (m.get("content") or "").strip()
+            if text_val:
+                contents.append({"role": role, "parts": [{"text": text_val}]})
+    if not contents:
+        contents.append({"role": "user", "parts": [{"text": query}]})
 
     final_text = ""
     loops = 0
     total_prompt_tokens = 0
     total_completion_tokens = 0
     has_real_usage = False
+
+    def _accumulate_usage(res_data: dict[str, Any]):
+        nonlocal total_prompt_tokens, total_completion_tokens, has_real_usage
+        usage_meta = res_data.get("usageMetadata") or {}
+        p_tok = int(usage_meta.get("promptTokenCount") or 0)
+        c_tok = int(usage_meta.get("candidatesTokenCount") or 0)
+        if p_tok > 0 or c_tok > 0:
+            total_prompt_tokens += p_tok
+            total_completion_tokens += c_tok
+            has_real_usage = True
 
     def _finalize_usage(answer_text: str):
         if has_real_usage:
@@ -237,37 +294,36 @@ async def run_react_agent_gemini(
                 model_name=target_model,
             )
 
+    def _build_payload(include_tools: bool) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_instruction}]},
+            "contents": contents,
+            "generationConfig": {
+                "temperature": safe_temp,
+                "maxOutputTokens": 2048,
+            },
+        }
+        if include_tools and gemini_tools:
+            payload["tools"] = gemini_tools
+        return payload
+
     async with httpx.AsyncClient(timeout=45.0) as client:
         while loops < max_loops:
             loops += 1
-            payload: dict[str, Any] = {
-                "contents": contents,
-                "generationConfig": {
-                    "temperature": 0.2,
-                    "maxOutputTokens": 2048,
-                },
-            }
-            if gemini_tools:
-                payload["tools"] = gemini_tools
-
             call_start = time.perf_counter()
-            res = await client.post(url, json=payload)
+            res = await client.post(url, json=_build_payload(include_tools=True))
             call_latency = round((time.perf_counter() - call_start) * 1000, 2)
 
             if res.status_code != 200:
+                if is_gemini_geo_blocked(res.status_code, res.text):
+                    raise GeminiGeoBlockedError(f"Gemini Geo-Blocked ({res.status_code}): {res.text}")
                 trace.add_thought(target_model, "ERROR", f"Gemini API error {res.status_code}", call_latency)
                 err_msg = f"Xin lỗi, hệ thống AI tạm thời gặp sự cố ({res.status_code})."
                 _finalize_usage(err_msg)
                 return err_msg, trace.to_dict()
 
             res_data = res.json()
-            usage_meta = res_data.get("usageMetadata") or {}
-            step_prompt_tokens = int(usage_meta.get("promptTokenCount") or 0)
-            step_completion_tokens = int(usage_meta.get("candidatesTokenCount") or 0)
-            if step_prompt_tokens > 0 or step_completion_tokens > 0:
-                total_prompt_tokens += step_prompt_tokens
-                total_completion_tokens += step_completion_tokens
-                has_real_usage = True
+            _accumulate_usage(res_data)
 
             candidates = res_data.get("candidates", [])
             if not candidates:
@@ -279,78 +335,262 @@ async def run_react_agent_gemini(
             content = candidates[0].get("content", {})
             parts = content.get("parts", [])
 
-            # Check for Function Calls
-            function_call = None
-            text_response = ""
+            # Collect ALL parallel functionCalls in this turn
+            function_calls: list[dict[str, Any]] = []
+            text_parts: list[str] = []
             for p in parts:
-                if "functionCall" in p:
-                    function_call = p["functionCall"]
-                if "text" in p:
-                    text_response += p["text"]
+                if "functionCall" in p and isinstance(p["functionCall"], dict):
+                    function_calls.append(p["functionCall"])
+                if "text" in p and p["text"]:
+                    text_parts.append(p["text"])
 
-            # Case A: LLM decided to call a Tool
-            if function_call:
-                tool_name = function_call.get("name")
-                arguments = function_call.get("args", {})
+            text_response = "".join(text_parts).strip()
 
-                trace.add_thought(
-                    target_model,
-                    "CALL_TOOL",
-                    f"Kích hoạt công cụ '{tool_name}' với tham số: {json.dumps(arguments, ensure_ascii=False)}",
-                    call_latency,
-                )
-
-                tool = tool_map.get(tool_name)
-                if not tool:
-                    # Tool does not exist in registry
-                    observation = {"error": f"Công cụ '{tool_name}' không tồn tại hoặc đã bị vô hiệu hóa."}
-                    trace.add_validation(tool_name, False, "Tool not in registry")
-                else:
-                    # 1. Validate arguments
-                    valid, val_err = validate_arguments(tool.parameters_schema, arguments)
-                    trace.add_validation(tool_name, valid, val_err)
-
-                    if not valid:
-                        observation = {"error": f"Lỗi tham số: {val_err}. Vui lòng tự sửa lại tham số hoặc hỏi lại khách."}
-                    else:
-                        # 2. Execute tool via Action Gateway (timeout=6.0s, cap=4KB)
-                        exec_res = await execute_tool(tool, arguments, timeout=6.0)
-                        trace.add_tool_call(
-                            tool_name=tool.name,
-                            endpoint=tool.endpoint_url,
-                            method=tool.http_method.value,
-                            status_code=exec_res["status_code"],
-                            latency_ms=exec_res["latency_ms"],
-                            payload=exec_res["data"],
-                            error=exec_res["error"],
-                        )
-                        observation = exec_res["data"] if exec_res["success"] else {"error": exec_res["error"]}
-
-                # Append assistant model response containing function call
+            if function_calls:
                 contents.append(content)
-                # Append tool observation response back to Gemini (Gemini 3.x requires role='user' for functionResponse)
-                fn_response_payload: dict[str, Any] = {
-                    "name": tool_name,
-                    "response": {"output": observation},
-                }
-                if "id" in function_call:
-                    fn_response_payload["id"] = function_call["id"]
+                response_parts: list[dict[str, Any]] = []
 
-                contents.append({
-                    "role": "user",
-                    "parts": [
-                        {
-                            "functionResponse": fn_response_payload
-                        }
-                    ],
-                })
-                # Loop continues to generate natural response from observation
+                for fc in function_calls:
+                    tool_name = fc.get("name") or ""
+                    arguments = fc.get("args") or {}
+                    trace.add_thought(
+                        target_model,
+                        "CALL_TOOL",
+                        f"Kích hoạt công cụ '{tool_name}' với tham số: {json.dumps(arguments, ensure_ascii=False)}",
+                        call_latency,
+                    )
+                    observation = await _run_single_tool(tool_name, arguments, tool_map, trace)
+                    fn_response_payload: dict[str, Any] = {
+                        "name": tool_name,
+                        "response": {"output": observation},
+                    }
+                    if "id" in fc:
+                        fn_response_payload["id"] = fc["id"]
+                    response_parts.append({"functionResponse": fn_response_payload})
+
+                # Gemini 3.x requires role='user' for functionResponse parts
+                contents.append({"role": "user", "parts": response_parts})
                 continue
 
-            # Case B: LLM produced final text answer
-            final_text = text_response.strip()
+            # Final answer produced
+            final_text = text_response
             trace.add_synthesis(target_model, call_latency, final_text)
             break
+
+        # Guaranteed Final Synthesis if max_loops ended on a tool call
+        if not final_text:
+            call_start = time.perf_counter()
+            res = await client.post(url, json=_build_payload(include_tools=False))
+            call_latency = round((time.perf_counter() - call_start) * 1000, 2)
+            if res.status_code == 200:
+                res_data = res.json()
+                _accumulate_usage(res_data)
+                candidates = res_data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    final_text = "".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                    trace.add_synthesis(target_model, call_latency, final_text)
+
+    if not final_text:
+        final_text = "Xin lỗi, tôi đã thu thập dữ liệu nhưng chưa thể tổng hợp câu trả lời hoàn chỉnh. Vui lòng thử hỏi lại cụ thể hơn."
+
+    _finalize_usage(final_text)
+    trace.print_console_summary()
+    return final_text, trace.to_dict()
+
+
+# ---------------------------------------------------------------------------
+# ReAct Execution Core 2: OpenAI-Compatible (OpenAI, OpenRouter, DeepSeek, Groq)
+# ---------------------------------------------------------------------------
+async def run_react_agent_openai(
+    api_key: str,
+    model_name: str,
+    system_instruction: str,
+    query: str,
+    tools: list[AgentTool],
+    base_url: str = "https://api.openai.com/v1/chat/completions",
+    trace: TraceCollector | None = None,
+    max_loops: int = 3,
+    messages: list[dict[str, str]] | None = None,
+    temperature: float = 0.3,
+) -> tuple[str, dict[str, Any]]:
+    """
+    Executes ReAct reasoning loop on any OpenAI-compatible Chat Completions endpoint
+    (OpenAI, DeepSeek, OpenRouter, Groq — including Claude & Gemini routed via OpenRouter):
+      - Uses native `role: "system"` + multi-turn message array
+      - Supports parallel `tool_calls` in a single turn
+      - Guarantees a final synthesis pass if `max_loops` is reached
+      - Accumulates exact `usage.prompt_tokens` & `usage.completion_tokens`
+    """
+    if trace is None:
+        trace = TraceCollector(query=query)
+
+    target_model = model_name or "gpt-4o-mini"
+    tool_map = {t.name: t for t in tools}
+    openai_tools = format_tools_for_openai(tools)
+    safe_temp = max(0.0, min(1.0, float(temperature if temperature is not None else 0.3)))
+
+    chat_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_instruction}
+    ]
+    if messages:
+        for m in messages:
+            role = "assistant" if m.get("role") == "assistant" else "user"
+            text_val = (m.get("content") or "").strip()
+            if text_val:
+                chat_messages.append({"role": role, "content": text_val})
+    else:
+        chat_messages.append({"role": "user", "content": query})
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    final_text = ""
+    loops = 0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    has_real_usage = False
+
+    def _accumulate_usage(res_data: dict[str, Any]):
+        nonlocal total_prompt_tokens, total_completion_tokens, has_real_usage
+        u = res_data.get("usage") or {}
+        p_tok = int(u.get("prompt_tokens") or 0)
+        c_tok = int(u.get("completion_tokens") or 0)
+        if p_tok > 0 or c_tok > 0:
+            total_prompt_tokens += p_tok
+            total_completion_tokens += c_tok
+            has_real_usage = True
+
+    def _finalize_usage(answer_text: str):
+        if has_real_usage:
+            trace.set_usage(
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                is_estimated=False,
+                model_name=target_model,
+            )
+        else:
+            trace.set_usage(
+                prompt_tokens=estimate_tokens(f"{system_instruction}\n{query}"),
+                completion_tokens=estimate_tokens(answer_text),
+                is_estimated=True,
+                model_name=target_model,
+            )
+
+    def _build_payload(include_tools: bool) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": chat_messages,
+            "temperature": safe_temp,
+            "max_tokens": 2048,
+        }
+        if include_tools and openai_tools:
+            payload["tools"] = openai_tools
+            payload["tool_choice"] = "auto"
+        return payload
+
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        while loops < max_loops:
+            loops += 1
+            call_start = time.perf_counter()
+            res = await client.post(base_url, json=_build_payload(include_tools=True), headers=headers)
+            call_latency = round((time.perf_counter() - call_start) * 1000, 2)
+
+            if res.status_code != 200:
+                short_err = (res.text or "").strip()[:200]
+                print(f"[REACT_OPENAI_ERROR] model={target_model} status={res.status_code}: {short_err}")
+                trace.add_thought(
+                    target_model,
+                    "ERROR",
+                    f"LLM API error {res.status_code}: {short_err}",
+                    call_latency,
+                )
+                err_msg = f"Xin lỗi, hệ thống AI tạm thời gặp sự cố ({res.status_code})."
+                _finalize_usage(err_msg)
+                return err_msg, trace.to_dict()
+
+            res_data = res.json()
+            _accumulate_usage(res_data)
+
+            choices = res_data.get("choices", [])
+            if not choices:
+                trace.add_thought(target_model, "NO_OUTPUT", "Không nhận được phản hồi từ AI", call_latency)
+                no_out_msg = "Xin lỗi, hiện tại tôi không thể sinh câu trả lời."
+                _finalize_usage(no_out_msg)
+                return no_out_msg, trace.to_dict()
+
+            assistant_msg = choices[0].get("message", {}) or {}
+            tool_calls = assistant_msg.get("tool_calls") or []
+            content_text = (assistant_msg.get("content") or "").strip()
+
+            if tool_calls:
+                # Preserve exact assistant message with tool_calls for conversation continuity
+                chat_messages.append({
+                    "role": "assistant",
+                    "content": assistant_msg.get("content"),
+                    "tool_calls": tool_calls,
+                })
+
+                for tc in tool_calls:
+                    tc_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
+                    fn = tc.get("function") or {}
+                    tool_name = fn.get("name") or ""
+                    raw_args = fn.get("arguments")
+
+                    if isinstance(raw_args, dict):
+                        arguments = raw_args
+                        parse_err = None
+                    else:
+                        try:
+                            arguments = json.loads(raw_args) if raw_args else {}
+                            parse_err = None
+                        except Exception as je:
+                            arguments = {}
+                            parse_err = f"JSON tham số không hợp lệ: {je}"
+
+                    trace.add_thought(
+                        target_model,
+                        "CALL_TOOL",
+                        f"Kích hoạt công cụ '{tool_name}' với tham số: {json.dumps(arguments, ensure_ascii=False)}",
+                        call_latency,
+                    )
+
+                    if parse_err:
+                        trace.add_validation(tool_name, False, parse_err)
+                        observation: Any = {"error": parse_err}
+                    else:
+                        observation = await _run_single_tool(tool_name, arguments, tool_map, trace)
+
+                    chat_messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "name": tool_name,
+                        "content": json.dumps(observation, ensure_ascii=False),
+                    })
+                continue
+
+            # Final natural-language answer produced
+            final_text = content_text
+            trace.add_synthesis(target_model, call_latency, final_text)
+            break
+
+        # Guaranteed Final Synthesis if max_loops ended on a tool call
+        if not final_text:
+            call_start = time.perf_counter()
+            res = await client.post(base_url, json=_build_payload(include_tools=False), headers=headers)
+            call_latency = round((time.perf_counter() - call_start) * 1000, 2)
+            if res.status_code == 200:
+                res_data = res.json()
+                _accumulate_usage(res_data)
+                choices = res_data.get("choices", [])
+                if choices:
+                    final_text = (choices[0].get("message", {}).get("content") or "").strip()
+                    trace.add_synthesis(target_model, call_latency, final_text)
+
+    if not final_text:
+        final_text = "Xin lỗi, tôi đã thu thập dữ liệu nhưng chưa thể tổng hợp câu trả lời hoàn chỉnh. Vui lòng thử hỏi lại cụ thể hơn."
 
     _finalize_usage(final_text)
     trace.print_console_summary()

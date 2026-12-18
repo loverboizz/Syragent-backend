@@ -75,6 +75,13 @@ class KnowledgeChunkResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # RAG Query Schemas (Chat)
 # ---------------------------------------------------------------------------
+class ChatHistoryMessage(BaseModel):
+    """Single message turn passed as conversation context."""
+
+    role: str = Field(..., pattern="^(user|assistant)$")
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
 class RAGQueryRequest(BaseModel):
     """User message / question submitted to the RAG chat agent."""
 
@@ -89,6 +96,11 @@ class RAGQueryRequest(BaseModel):
         default=None,
         max_length=100,
         description="Anonymous visitor identifier stored on client browser",
+    )
+    chat_history: list[ChatHistoryMessage] | None = Field(
+        default=None,
+        max_length=10,
+        description="Optional recent conversation turns for multi-turn Playground/API context",
     )
 
 

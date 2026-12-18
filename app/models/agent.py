@@ -9,7 +9,7 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import String, DateTime, Enum, ForeignKey, Text, func
+from sqlalchemy import Float, String, DateTime, Enum, ForeignKey, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -53,6 +53,19 @@ class Agent(Base):
         nullable=False,
         default="models/gemini-3.6-flash",
         comment="Managed LLM model identifier",
+    )
+    system_prompt: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default=None,
+        comment="Custom persona / system instructions configured per Service Agent",
+    )
+    temperature: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.3,
+        server_default="0.3",
+        comment="Sampling temperature (0.0 - 1.0) controlling response creativity",
     )
     ai_tier: Mapped[AITier] = mapped_column(
         Enum(AITier, name="ai_tier", create_constraint=True),

@@ -40,6 +40,17 @@ class AgentCreate(BaseModel):
             "deepseek-chat",
         ],
     )
+    system_prompt: str | None = Field(
+        default=None,
+        max_length=8000,
+        description="Custom system persona & business instructions for this Agent",
+    )
+    temperature: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=1.0,
+        description="LLM sampling temperature (0.0 = strict factual, 1.0 = creative)",
+    )
 
 
 class AgentUpdate(BaseModel):
@@ -49,6 +60,8 @@ class AgentUpdate(BaseModel):
 
     llm_provider: str | None = Field(default=None, min_length=1, max_length=50)
     model_name: str | None = Field(default=None, min_length=1, max_length=100)
+    system_prompt: str | None = Field(default=None, max_length=8000)
+    temperature: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +76,8 @@ class AgentResponse(BaseModel):
     service_id: uuid.UUID
     llm_provider: str
     model_name: str
+    system_prompt: str | None = None
+    temperature: float = 0.3
     created_at: datetime
     updated_at: datetime
 

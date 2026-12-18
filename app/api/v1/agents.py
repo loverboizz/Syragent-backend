@@ -128,6 +128,8 @@ async def create_agent(
         service_id=payload.service_id,
         llm_provider=payload.llm_provider,
         model_name=payload.model_name,
+        system_prompt=(payload.system_prompt or "").strip() or None,
+        temperature=payload.temperature,
         ai_tier=AITier.FREE,
         encrypted_api_key=None,
     )
@@ -184,6 +186,10 @@ async def update_agent(
         agent.llm_provider = payload.llm_provider
     if payload.model_name is not None:
         agent.model_name = payload.model_name
+    if "system_prompt" in payload.model_fields_set:
+        agent.system_prompt = (payload.system_prompt or "").strip() or None
+    if payload.temperature is not None:
+        agent.temperature = payload.temperature
 
     # Ensure managed defaults
     agent.ai_tier = AITier.FREE
@@ -228,12 +234,19 @@ async def test_chat_with_agent(
             detail=quota_reason or "Doanh nghiệp đã vượt hạn mức sử dụng AI trong tháng này.",
         )
 
+    history_dicts = (
+        [{"role": m.role, "content": m.content} for m in payload.chat_history]
+        if payload.chat_history
+        else None
+    )
+
     try:
         answer, sources, trace_dict = await answer_rag_query(
             db=db,
             agent=agent,
             service_name=service.name,
             query=payload.question,
+            chat_history=history_dicts,
             company_id=service.company_id,
             service_id=service.id,
             operation_type=UsageOperationType.PLAYGROUND.value,

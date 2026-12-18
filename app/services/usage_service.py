@@ -25,9 +25,11 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     # Google Gemini
     "models/gemini-3.6-flash": (0.15, 0.60),
     "gemini-3.6-flash": (0.15, 0.60),
+    "google/gemini-3.6-flash": (0.15, 0.60),
     "google/gemini-2.5-flash": (0.15, 0.60),
     "models/gemini-3.1-pro-preview": (1.25, 5.00),
     "gemini-3.1-pro-preview": (1.25, 5.00),
+    "google/gemini-3.1-pro-preview": (1.25, 5.00),
     "google/gemini-2.5-pro": (1.25, 5.00),
     # OpenAI
     "gpt-4o-mini": (0.15, 0.60),
@@ -46,6 +48,7 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     # Embeddings
     "gemini-embedding-001": (0.02, 0.00),
     "models/gemini-embedding-001": (0.02, 0.00),
+    "google/gemini-embedding-001": (0.02, 0.00),
     "text-embedding-004": (0.02, 0.00),
 }
 

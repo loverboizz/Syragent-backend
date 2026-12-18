@@ -12,11 +12,12 @@ Enforces:
 
 import time
 from typing import Any
+from urllib.parse import quote
 import httpx
 
 from app.core.security import decrypt_headers
 from app.models.agent_tool import AgentTool, HttpMethod
-from app.services.tool_validator import truncate_payload
+from app.services.tool_validator import truncate_payload, validate_endpoint_url
 
 
 async def execute_tool(
@@ -124,12 +125,24 @@ async def execute_tool(
             # Fall back to standard HTTP execution below
             pass
 
-    # 3. Interpolate path parameters (e.g., https://api.shop.com/v1/orders/{order_id})
-    endpoint_url = tool.endpoint_url
+    # 3. Validate outbound endpoint URL (defense-in-depth Anti-SSRF) & safely URL-encode path params
+    endpoint_url = tool.endpoint_url or ""
+    url_ok, url_err = validate_endpoint_url(endpoint_url)
+    if not url_ok:
+        elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+        return {
+            "success": False,
+            "status_code": 403,
+            "data": None,
+            "latency_ms": elapsed,
+            "error": url_err or "URL công cụ không hợp lệ.",
+        }
+
     for key in list(args.keys()):
         placeholder = f"{{{key}}}"
         if placeholder in endpoint_url:
-            endpoint_url = endpoint_url.replace(placeholder, str(args.pop(key)))
+            encoded_val = quote(str(args.pop(key)), safe="")
+            endpoint_url = endpoint_url.replace(placeholder, encoded_val)
 
     # 3. Perform HTTP request via httpx
     method_str = tool.http_method.value if isinstance(tool.http_method, HttpMethod) else str(tool.http_method)
