@@ -520,10 +520,16 @@
       return msgEl;
     }
 
+    let isSending = false;
+    const submitBtn = form.querySelector("button[type='submit']");
+
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const question = input.value.trim();
-      if (!question) return;
+      if (!question || isSending) return;
+
+      isSending = true;
+      if (submitBtn) submitBtn.disabled = true;
 
       appendMessage(question, true);
       input.value = "";
@@ -610,6 +616,9 @@
               const event = JSON.parse(jsonStr);
               if (event.type === "sources") {
                 sourcesList = event.sources || [];
+              } else if (event.type === "status") {
+                typing.style.display = "flex";
+                msgs.scrollTop = msgs.scrollHeight;
               } else if (event.type === "token") {
                 if (!hasReceivedFirstToken) {
                   hasReceivedFirstToken = true;
@@ -619,10 +628,12 @@
                 renderBotContent();
               } else if (event.type === "done") {
                 typing.style.display = "none";
-                renderBotContent();
+                if (botText.trim()) {
+                  renderBotContent();
+                }
               } else if (event.type === "error") {
                 typing.style.display = "none";
-                botText += `\n⚠️ [Lỗi]: ${event.error}`;
+                botText += `\n⚠️ [Lỗi]: ${event.error || "Không nhận được phản hồi từ AI."}`;
                 renderBotContent();
               }
             } catch (err) {
@@ -642,6 +653,10 @@
         }
         console.error("AI Widget Connection Error:", err);
         appendMessage(`⚠️ Có sự cố kết nối tới máy chủ AI Agent (${apiBase}). Vui lòng kiểm tra lại kết nối mạng hoặc đảm bảo backend đang chạy!`, false);
+      } finally {
+        isSending = false;
+        if (submitBtn) submitBtn.disabled = false;
+        input.focus();
       }
     });
   }

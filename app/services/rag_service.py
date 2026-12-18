@@ -37,6 +37,26 @@ from app.services.usage_service import estimate_tokens, record_usage
 
 DEFAULT_MAX_COSINE_DISTANCE = 0.65
 
+# Circuit breaker for Google Direct Gemini API (geo-block or transient stall/timeout)
+_gemini_direct_skip_until: float = 0.0
+_GEMINI_FALLBACK_EXCEPTIONS = (
+    GeminiGeoBlockedError,
+    httpx.TimeoutException,
+    httpx.ConnectError,
+    httpx.RemoteProtocolError,
+)
+
+
+def _is_gemini_direct_healthy() -> bool:
+    return time.monotonic() >= _gemini_direct_skip_until
+
+
+def _mark_gemini_direct_unhealthy(exc: Exception) -> None:
+    global _gemini_direct_skip_until
+    ttl = 900.0 if isinstance(exc, GeminiGeoBlockedError) else 300.0
+    _gemini_direct_skip_until = time.monotonic() + ttl
+    print(f"[GEMINI_FALLBACK] Routing Gemini to OpenRouter for {int(ttl)}s ({type(exc).__name__})")
+
 PROVIDER_BASE_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1/chat/completions",
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
@@ -191,6 +211,7 @@ async def _call_gemini_generate(
     system_instruction: str | None = None,
     messages: list[dict[str, str]] | None = None,
     temperature: float = 0.3,
+    timeout_seconds: float = 45.0,
 ) -> tuple[str, dict[str, Any]]:
     """Call Google Gemini generateContent API with native systemInstruction & token metering."""
     target_model = _normalize_gemini_model(model_name)
@@ -216,7 +237,7 @@ async def _call_gemini_generate(
         m.get("content", "") for m in (messages or [])
     )
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         res = await client.post(url, json=payload)
         if res.status_code != 200:
             if is_gemini_geo_blocked(res.status_code, res.text):
@@ -376,6 +397,7 @@ async def _call_gemini_stream(
     system_instruction: str | None = None,
     messages: list[dict[str, str]] | None = None,
     temperature: float = 0.3,
+    timeout_seconds: float = 60.0,
 ) -> AsyncIterator[str]:
     """Call Google Gemini streamGenerateContent API via SSE."""
     target_model = _normalize_gemini_model(model_name)
@@ -395,7 +417,7 @@ async def _call_gemini_stream(
     if system_instruction:
         payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         async with client.stream("POST", url, json=payload) as response:
             if response.status_code != 200:
                 err_body = (await response.aread()).decode("utf-8", errors="ignore")
@@ -580,8 +602,8 @@ def _find_openrouter_fallback_key() -> str:
     """Return any configured OpenRouter key (sk-or-v1-...) across env vars."""
     for candidate in (
         settings.OPENROUTER_API_KEY,
-        settings.DEEPSEEK_API_KEY,
         settings.OPENAI_API_KEY,
+        settings.DEEPSEEK_API_KEY,
         settings.ANTHROPIC_API_KEY,
     ):
         if candidate and candidate.startswith("sk-or-v1-"):
@@ -769,20 +791,7 @@ async def answer_rag_query(
         actual_model = model_name
         try:
             if provider == "google":
-                try:
-                    answer, trace_dict = await run_react_agent_gemini(
-                        api_key=api_key,
-                        model_name=model_name,
-                        system_instruction=system_instruction,
-                        query=query,
-                        tools=tools,
-                        trace=trace,
-                        messages=messages,
-                        temperature=agent_temp,
-                    )
-                except GeminiGeoBlockedError:
-                    if not openrouter_key:
-                        raise
+                if openrouter_key and not _is_gemini_direct_healthy():
                     actual_provider = "openrouter"
                     actual_model = OPENROUTER_MODEL_MAP.get(model_name, "google/gemini-3.6-flash")
                     answer, trace_dict = await run_react_agent_openai(
@@ -796,6 +805,36 @@ async def answer_rag_query(
                         messages=messages,
                         temperature=agent_temp,
                     )
+                else:
+                    try:
+                        answer, trace_dict = await run_react_agent_gemini(
+                            api_key=api_key,
+                            model_name=model_name,
+                            system_instruction=system_instruction,
+                            query=query,
+                            tools=tools,
+                            trace=trace,
+                            messages=messages,
+                            temperature=agent_temp,
+                            timeout_seconds=12.0 if openrouter_key else 45.0,
+                        )
+                    except _GEMINI_FALLBACK_EXCEPTIONS as gem_exc:
+                        if not openrouter_key:
+                            raise
+                        _mark_gemini_direct_unhealthy(gem_exc)
+                        actual_provider = "openrouter"
+                        actual_model = OPENROUTER_MODEL_MAP.get(model_name, "google/gemini-3.6-flash")
+                        answer, trace_dict = await run_react_agent_openai(
+                            api_key=openrouter_key,
+                            model_name=actual_model,
+                            system_instruction=system_instruction,
+                            query=query,
+                            tools=tools,
+                            base_url=PROVIDER_BASE_URLS["openrouter"],
+                            trace=trace,
+                            messages=messages,
+                            temperature=agent_temp,
+                        )
             elif provider in PROVIDER_BASE_URLS:
                 # Native OpenAI-compatible ReAct using the EXACT selected model (DeepSeek, GPT-4o, OpenRouter, Groq)
                 answer, trace_dict = await run_react_agent_openai(
@@ -902,17 +941,7 @@ async def answer_rag_query(
                 temperature=agent_temp,
             )
         else:
-            try:
-                answer, usage_info = await _call_gemini_generate(
-                    api_key=api_key,
-                    model_name=model_name,
-                    system_instruction=system_instruction,
-                    messages=messages,
-                    temperature=agent_temp,
-                )
-            except GeminiGeoBlockedError:
-                if not openrouter_key:
-                    raise
+            if openrouter_key and not _is_gemini_direct_healthy():
                 actual_provider = "openrouter"
                 actual_model = OPENROUTER_MODEL_MAP.get(model_name, "google/gemini-3.6-flash")
                 answer, usage_info = await _call_openai_generate(
@@ -923,6 +952,30 @@ async def answer_rag_query(
                     messages=messages,
                     temperature=agent_temp,
                 )
+            else:
+                try:
+                    answer, usage_info = await _call_gemini_generate(
+                        api_key=api_key,
+                        model_name=model_name,
+                        system_instruction=system_instruction,
+                        messages=messages,
+                        temperature=agent_temp,
+                        timeout_seconds=12.0 if openrouter_key else 45.0,
+                    )
+                except _GEMINI_FALLBACK_EXCEPTIONS as gem_exc:
+                    if not openrouter_key:
+                        raise
+                    _mark_gemini_direct_unhealthy(gem_exc)
+                    actual_provider = "openrouter"
+                    actual_model = OPENROUTER_MODEL_MAP.get(model_name, "google/gemini-3.6-flash")
+                    answer, usage_info = await _call_openai_generate(
+                        api_key=openrouter_key,
+                        model_name=actual_model,
+                        base_url=PROVIDER_BASE_URLS["openrouter"],
+                        system_instruction=system_instruction,
+                        messages=messages,
+                        temperature=agent_temp,
+                    )
     except Exception:
         if company_id is not None:
             await record_usage(
@@ -987,6 +1040,7 @@ async def stream_rag_query(
     resolved_provider = (agent.llm_provider or "google").lower().strip()
     resolved_model = (agent.model_name or "models/gemini-3.6-flash").strip()
     prompt_for_fallback = query
+    usage_already_logged = False
 
     try:
         # 1. Retrieve relevant chunks
@@ -1015,6 +1069,7 @@ async def stream_rag_query(
         # If tools exist, notify client of tool reasoning phase and run Multi-Model ReAct
         if tools:
             yield f"data: {json.dumps({'type': 'status', 'message': 'Đang phân tích & tra cứu công cụ...'}, ensure_ascii=False)}\n\n"
+            usage_already_logged = True
             answer, sources, trace_dict = await answer_rag_query(
                 db=db,
                 agent=agent,
@@ -1090,21 +1145,7 @@ async def stream_rag_query(
                 full_answer_parts.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'token': token}, ensure_ascii=False)}\n\n"
         else:
-            try:
-                stream_iter = _call_gemini_stream(
-                    api_key=api_key,
-                    model_name=model_name,
-                    usage_out=usage_out,
-                    system_instruction=system_instruction,
-                    messages=messages,
-                    temperature=agent_temp,
-                )
-                async for token in stream_iter:
-                    full_answer_parts.append(token)
-                    yield f"data: {json.dumps({'type': 'token', 'token': token}, ensure_ascii=False)}\n\n"
-            except GeminiGeoBlockedError:
-                if not openrouter_key:
-                    raise
+            if openrouter_key and not _is_gemini_direct_healthy():
                 resolved_provider = "openrouter"
                 resolved_model = OPENROUTER_MODEL_MAP.get(model_name, "google/gemini-3.6-flash")
                 fallback_iter = _call_openai_stream(
@@ -1119,6 +1160,38 @@ async def stream_rag_query(
                 async for token in fallback_iter:
                     full_answer_parts.append(token)
                     yield f"data: {json.dumps({'type': 'token', 'token': token}, ensure_ascii=False)}\n\n"
+            else:
+                try:
+                    stream_iter = _call_gemini_stream(
+                        api_key=api_key,
+                        model_name=model_name,
+                        usage_out=usage_out,
+                        system_instruction=system_instruction,
+                        messages=messages,
+                        temperature=agent_temp,
+                        timeout_seconds=12.0 if openrouter_key else 60.0,
+                    )
+                    async for token in stream_iter:
+                        full_answer_parts.append(token)
+                        yield f"data: {json.dumps({'type': 'token', 'token': token}, ensure_ascii=False)}\n\n"
+                except _GEMINI_FALLBACK_EXCEPTIONS as gem_exc:
+                    if not openrouter_key or full_answer_parts:
+                        raise
+                    _mark_gemini_direct_unhealthy(gem_exc)
+                    resolved_provider = "openrouter"
+                    resolved_model = OPENROUTER_MODEL_MAP.get(model_name, "google/gemini-3.6-flash")
+                    fallback_iter = _call_openai_stream(
+                        api_key=openrouter_key,
+                        model_name=resolved_model,
+                        base_url=PROVIDER_BASE_URLS["openrouter"],
+                        usage_out=usage_out,
+                        system_instruction=system_instruction,
+                        messages=messages,
+                        temperature=agent_temp,
+                    )
+                    async for token in fallback_iter:
+                        full_answer_parts.append(token)
+                        yield f"data: {json.dumps({'type': 'token', 'token': token}, ensure_ascii=False)}\n\n"
 
         completed_answer = "".join(full_answer_parts).strip()
         total_latency_ms = round((time.perf_counter() - start_ts) * 1000, 2)
@@ -1156,7 +1229,7 @@ async def stream_rag_query(
         yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
 
     except Exception as exc:
-        if company_id is not None:
+        if company_id is not None and not usage_already_logged:
             await record_usage(
                 company_id=company_id,
                 service_id=service_id,

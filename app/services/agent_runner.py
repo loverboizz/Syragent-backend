@@ -226,6 +226,7 @@ async def run_react_agent_gemini(
     max_loops: int = 3,
     messages: list[dict[str, str]] | None = None,
     temperature: float = 0.3,
+    timeout_seconds: float = 45.0,
 ) -> tuple[str, dict[str, Any]]:
     """
     Executes ReAct reasoning loop with Google Gemini API using native systemInstruction:
@@ -307,7 +308,7 @@ async def run_react_agent_gemini(
             payload["tools"] = gemini_tools
         return payload
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         while loops < max_loops:
             loops += 1
             call_start = time.perf_counter()
@@ -413,6 +414,7 @@ async def run_react_agent_openai(
     max_loops: int = 3,
     messages: list[dict[str, str]] | None = None,
     temperature: float = 0.3,
+    timeout_seconds: float = 45.0,
 ) -> tuple[str, dict[str, Any]]:
     """
     Executes ReAct reasoning loop on any OpenAI-compatible Chat Completions endpoint
@@ -491,7 +493,7 @@ async def run_react_agent_openai(
             payload["tool_choice"] = "auto"
         return payload
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         while loops < max_loops:
             loops += 1
             call_start = time.perf_counter()
