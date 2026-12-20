@@ -7,6 +7,10 @@ Handles:
   - Vector similarity search (HNSW Cosine) + LLM Response Generation
 """
 
+import math
+import threading
+import time
+from collections import OrderedDict, deque
 from urllib.parse import urlparse
 from typing import Annotated
 
@@ -31,6 +35,77 @@ from app.services.rag_service import answer_rag_query, stream_rag_query
 from app.services.usage_service import check_quota_allowed, record_usage
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding window rate limiter with bounded LRU eviction."""
+
+    def __init__(
+        self,
+        max_requests: int = 20,
+        window_seconds: int = 60,
+        max_keys: int = 10_000,
+    ) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self.max_keys = max_keys
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def is_allowed(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._buckets[key] = bucket
+            else:
+                self._buckets.move_to_end(key)
+                while bucket and bucket[0] <= cutoff:
+                    bucket.popleft()
+
+            if len(bucket) >= self.max_requests:
+                if bucket:
+                    retry_after = max(
+                        1, math.ceil(self.window_seconds - (now - bucket[0]))
+                    )
+                else:
+                    retry_after = max(1, math.ceil(self.window_seconds))
+                while len(self._buckets) > self.max_keys:
+                    self._buckets.popitem(last=False)
+                return False, retry_after
+
+            bucket.append(now)
+            while len(self._buckets) > self.max_keys:
+                self._buckets.popitem(last=False)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+chat_rate_limiter = SlidingWindowRateLimiter()
+
+
+def _get_client_ip(request: Request) -> str:
+    return request.client.host if request and request.client and request.client.host else "unknown"
+
+
+def _enforce_chat_rate_limit(request: Request, service_code: str) -> None:
+    client_ip = _get_client_ip(request)
+    rate_key = f"{client_ip}:{service_code}"
+    allowed, retry_after = chat_rate_limiter.is_allowed(rate_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                f"Bạn đã gửi quá nhiều tin nhắn trong thời gian ngắn. "
+                f"Vui lòng thử lại sau {retry_after} giây."
+            ),
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 async def _build_authenticated_user_context(
@@ -160,6 +235,9 @@ async def chat_with_service_agent(
       4. Executes RAG search on `knowledge_chunks` filtered by `agent_id`.
       5. Calls the LLM to generate an accurate, grounded answer with source citations.
     """
+    # 0. Enforce per-IP + per-service sliding window rate limit before any DB/quota work
+    _enforce_chat_rate_limit(request, service_code)
+
     # 1. Fetch Service with attached Agent
     query = (
         select(Service)
@@ -213,17 +291,17 @@ async def chat_with_service_agent(
 
     # 4. Run RAG Pipeline (with automatic logged-in Syragent user context if token provided)
     user_ctx = await _build_authenticated_user_context(authorization, db)
-    enriched_query = f"{user_ctx}{payload.question}" if user_ctx else payload.question
 
     try:
         answer, sources, traces = await answer_rag_query(
             db=db,
             agent=agent,
             service_name=service.name,
-            query=enriched_query,
+            query=payload.question,
             company_id=service.company_id,
             service_id=service.id,
             operation_type=UsageOperationType.CHAT_SYNC.value,
+            runtime_context=user_ctx or None,
         )
     except Exception as exc:
         if settings.is_development:
@@ -260,6 +338,9 @@ async def chat_stream_with_service_agent(
       3. Validates Origin/Referer whitelist against `service.service_url` in production.
       4. Streams vector citations and LLM-generated tokens as SSE events.
     """
+    # 0. Enforce per-IP + per-service sliding window rate limit before any DB/quota work
+    _enforce_chat_rate_limit(request, service_code)
+
     # 1. Fetch Service with attached Agent
     query = (
         select(Service)
@@ -409,19 +490,19 @@ async def chat_stream_with_service_agent(
 
     # 5. Stream RAG Pipeline (with automatic logged-in Syragent user context if token provided)
     user_ctx = await _build_authenticated_user_context(authorization, db)
-    enriched_query = f"{user_ctx}{payload.question}" if user_ctx else payload.question
 
     return StreamingResponse(
         stream_rag_query(
             db=db,
             agent=agent,
             service_name=service.name,
-            query=enriched_query,
+            query=payload.question,
             chat_history=chat_history,
             on_complete=save_assistant_reply,
             company_id=service.company_id,
             service_id=service.id,
             operation_type=UsageOperationType.CHAT_STREAM.value,
+            runtime_context=user_ctx or None,
         ),
         media_type="text/event-stream",
         headers={

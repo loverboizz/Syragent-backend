@@ -173,8 +173,8 @@ def extract_text_from_file(filename: str, content: bytes) -> str:
 
 def split_text(
     text: str,
-    chunk_size: int = 600,
-    chunk_overlap: int = 100,
+    chunk_size: int = 800,
+    chunk_overlap: int = 120,
 ) -> list[str]:
     """
     Split a long text into semantically coherent chunks.
@@ -196,7 +196,8 @@ def split_text(
     def _split_into_pieces(t: str, sep_idx: int) -> list[str]:
         if sep_idx >= len(separators):
             # Fallback: slice by exact chunk_size
-            return [t[i : i + chunk_size] for i in range(0, len(t), chunk_size - chunk_overlap)]
+            step = max(1, chunk_size - chunk_overlap)
+            return [t[i : i + chunk_size] for i in range(0, len(t), step)]
 
         sep = separators[sep_idx]
         parts = t.split(sep)
@@ -219,14 +220,14 @@ def split_text(
     current_length = 0
 
     for piece in pieces:
-        piece_len = len(piece) + 1  # count spacing
+        piece_len = len(piece) + 1  # count newline separator
 
         if current_length + piece_len <= chunk_size:
             current_chunk.append(piece)
             current_length += piece_len
         else:
             if current_chunk:
-                combined = " ".join(current_chunk).strip()
+                combined = "\n".join(current_chunk).strip()
                 chunks.append(combined)
 
                 # Keep overlap from the end of the current chunk
@@ -245,7 +246,7 @@ def split_text(
             current_length += piece_len
 
     if current_chunk:
-        combined = " ".join(current_chunk).strip()
+        combined = "\n".join(current_chunk).strip()
         if combined:
             chunks.append(combined)
 

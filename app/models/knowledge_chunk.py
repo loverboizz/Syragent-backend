@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import String, Text, DateTime, ForeignKey, Index, func
+from sqlalchemy import Boolean, String, Text, DateTime, ForeignKey, Index, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -57,6 +57,21 @@ class KnowledgeChunk(Base):
         nullable=True,
         comment="Position of this chunk within its source document",
     )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+        index=True,
+        comment="Whether this chunk is active for RAG retrieval",
+    )
+    source_type: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="file",
+        server_default="file",
+        comment="Origin type of the chunk: 'file', 'text', 'qa', or 'url'",
+    )
 
     # --- Vector Embedding ---
     embedding = mapped_column(
@@ -70,6 +85,12 @@ class KnowledgeChunk(Base):
         DateTime(timezone=True),
         server_default=func.now(),
     )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
 
     # --- Relationships ---
     agent: Mapped["Agent"] = relationship(
@@ -79,6 +100,8 @@ class KnowledgeChunk(Base):
 
     # --- Table Args ---
     __table_args__ = (
+        # Composite index for fast per-agent source listing, filtering, and replacement
+        Index("ix_knowledge_chunks_agent_source", "agent_id", "source"),
         # HNSW index for fast ANN vector similarity search.
         # cosine distance is the default metric for Gemini embeddings.
         Index(

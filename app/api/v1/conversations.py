@@ -179,6 +179,7 @@ async def get_conversation(
                 role=m.role,
                 content=m.content,
                 sources=m.sources,
+                traces=m.traces,
                 created_at=m.created_at,
             )
             for m in sorted_messages
