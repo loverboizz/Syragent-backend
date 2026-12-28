@@ -77,6 +77,9 @@ async def list_conversations(
         stmt = stmt.where(
             (ConversationSession.title.ilike(search_pattern))
             | (ConversationSession.visitor_id.ilike(search_pattern))
+            | (ConversationSession.external_user_id.ilike(search_pattern))
+            | (ConversationSession.external_user_name.ilike(search_pattern))
+            | (ConversationSession.external_user_email.ilike(search_pattern))
         )
 
     stmt = stmt.limit(limit).offset(offset)
@@ -104,6 +107,10 @@ async def list_conversations(
                 service_name=s.service.name if s.service else None,
                 service_code=s.service.code if s.service else None,
                 visitor_id=s.visitor_id,
+                external_user_id=s.external_user_id,
+                external_user_name=s.external_user_name,
+                external_user_email=s.external_user_email,
+                external_user_role=s.external_user_role,
                 title=s.title or f"Khách #{s.visitor_id[:8]}",
                 status=s.status,
                 message_count=s.message_count,
@@ -138,7 +145,7 @@ async def get_conversation(
             Service.company_id == current_user.company_id,
         )
         .options(
-            joinedload(ConversationSession.service),
+            joinedload(ConversationSession.service).selectinload(Service.agent),
             selectinload(ConversationSession.messages),
         )
     )
@@ -166,12 +173,17 @@ async def get_conversation(
         service_name=session.service.name if session.service else None,
         service_code=session.service.code if session.service else None,
         visitor_id=session.visitor_id,
+        external_user_id=session.external_user_id,
+        external_user_name=session.external_user_name,
+        external_user_email=session.external_user_email,
+        external_user_role=session.external_user_role,
         title=session.title or f"Khách #{session.visitor_id[:8]}",
         status=session.status,
         message_count=session.message_count,
         last_active_at=session.last_active_at,
         created_at=session.created_at,
         updated_at=session.updated_at,
+        agent_id=session.service.agent.id if (session.service and session.service.agent) else None,
         messages=[
             ChatMessageResponse(
                 id=m.id,
@@ -180,6 +192,7 @@ async def get_conversation(
                 content=m.content,
                 sources=m.sources,
                 traces=m.traces,
+                feedback=m.feedback,
                 created_at=m.created_at,
             )
             for m in sorted_messages
@@ -239,6 +252,10 @@ async def update_conversation(
         service_name=session.service.name if session.service else None,
         service_code=session.service.code if session.service else None,
         visitor_id=session.visitor_id,
+        external_user_id=session.external_user_id,
+        external_user_name=session.external_user_name,
+        external_user_email=session.external_user_email,
+        external_user_role=session.external_user_role,
         title=session.title or f"Khách #{session.visitor_id[:8]}",
         status=session.status,
         message_count=session.message_count,

@@ -39,9 +39,15 @@ from app.models.user_permission import UserServiceScope
 from app.schemas.service import (
     ServiceCreate,
     ServiceDetailResponse,
+    ServiceIdentityConfigResponse,
     ServiceResponse,
     ServiceUpdate,
     ServiceWidgetConfigUpdate,
+)
+from app.services.identity_service import (
+    decrypt_identity_secret,
+    encrypt_identity_secret,
+    generate_identity_secret,
 )
 
 router = APIRouter(prefix="/services", tags=["Services"])
@@ -75,7 +81,7 @@ async def create_service(
             detail=f"Service code '{payload.code}' is already taken.",
         )
 
-    # 2. Create Service
+    # 2. Create Service (auto-generate per-service encrypted identity signing secret)
     service = Service(
         company_id=current_user.company_id,
         name=payload.name,
@@ -83,6 +89,8 @@ async def create_service(
         service_url=str(payload.service_url),
         is_active=payload.is_active,
         widget_config=payload.widget_config or {},
+        encrypted_identity_secret=encrypt_identity_secret(generate_identity_secret()),
+        require_verified_identity=False,
     )
     db.add(service)
     await db.flush()
@@ -246,11 +254,70 @@ async def update_service(
         service.is_active = payload.is_active
     if payload.widget_config is not None:
         service.widget_config = payload.widget_config
+    if payload.require_verified_identity is not None:
+        service.require_verified_identity = payload.require_verified_identity
 
     await db.flush()
     await db.refresh(service)
 
     return service
+
+
+@router.get(
+    "/{service_id}/identity-config",
+    response_model=ServiceIdentityConfigResponse,
+    summary="Get or lazily initialize per-service Enterprise Identity Secret",
+)
+async def get_service_identity_config(
+    service_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_UPDATE))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """
+    Return the decrypted HS256/HMAC `identity_secret` and `require_verified_identity` flag
+    for this Service. Lazily generates and persists a secret for legacy Services created
+    before Enterprise User Identity was enabled.
+    """
+    service = await verify_service_access(service_id, current_user, db)
+    plain_secret = decrypt_identity_secret(service.encrypted_identity_secret)
+    if not plain_secret:
+        plain_secret = generate_identity_secret()
+        service.encrypted_identity_secret = encrypt_identity_secret(plain_secret)
+        await db.flush()
+
+    return ServiceIdentityConfigResponse(
+        service_id=service.id,
+        service_code=service.code,
+        identity_secret=plain_secret,
+        require_verified_identity=bool(service.require_verified_identity),
+    )
+
+
+@router.post(
+    "/{service_id}/identity-secret/rotate",
+    response_model=ServiceIdentityConfigResponse,
+    summary="Rotate per-service Enterprise Identity Secret (invalidates prior JWTs)",
+)
+async def rotate_service_identity_secret(
+    service_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_UPDATE))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """
+    Generate a brand-new 256-bit `identity_secret` for this Service.
+    All enterprise identity JWTs signed with the previous secret immediately become invalid.
+    """
+    service = await verify_service_access(service_id, current_user, db)
+    new_secret = generate_identity_secret()
+    service.encrypted_identity_secret = encrypt_identity_secret(new_secret)
+    await db.flush()
+
+    return ServiceIdentityConfigResponse(
+        service_id=service.id,
+        service_code=service.code,
+        identity_secret=new_secret,
+        require_verified_identity=bool(service.require_verified_identity),
+    )
 
 
 @router.patch(

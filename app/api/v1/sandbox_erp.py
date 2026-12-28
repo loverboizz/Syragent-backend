@@ -362,6 +362,7 @@ async def syragent_diagnose_service(
     agent = agent_res.scalar_one_or_none()
 
     knowledge_chunks_count = 0
+    active_knowledge_chunks_count = 0
     knowledge_sources: list[str] = []
     active_tools_count = 0
     active_tools_list: list[dict[str, str]] = []
@@ -374,13 +375,21 @@ async def syragent_diagnose_service(
 
     if not agent:
         health_warnings.append(
-            "Dịch vụ chưa được khởi tạo cấu hình AI Agent. Vui lòng vào tab '1. Cấu Hình AI' và bấm Lưu cấu hình."
+            "Dịch vụ chưa được khởi tạo cấu hình AI Agent. Vui lòng vào tab 'Cấu hình Trợ lý AI' và bấm Lưu Cấu Hình Trợ Lý AI."
         )
     else:
         cnt_res = await db.execute(
             select(func.count(KnowledgeChunk.id)).where(KnowledgeChunk.agent_id == agent.id)
         )
         knowledge_chunks_count = cnt_res.scalar() or 0
+
+        active_cnt_res = await db.execute(
+            select(func.count(KnowledgeChunk.id)).where(
+                KnowledgeChunk.agent_id == agent.id,
+                KnowledgeChunk.is_active.is_(True),
+            )
+        )
+        active_knowledge_chunks_count = active_cnt_res.scalar() or 0
 
         src_res = await db.execute(
             select(KnowledgeChunk.source)
@@ -391,7 +400,11 @@ async def syragent_diagnose_service(
 
         if knowledge_chunks_count == 0:
             health_warnings.append(
-                "AI Agent chưa có tài liệu tri thức RAG nào (0 đoạn vector). Hãy vào tab '2. Kho Tri Thức (RAG)' để tải lên file PDF/DOCX/TXT."
+                "AI Agent chưa có tài liệu tri thức RAG nào (0 đoạn vector). Hãy vào tab 'Kho Tri thức & RAG' để nạp File, Văn bản, Q&A hoặc Website URL."
+            )
+        elif active_knowledge_chunks_count == 0:
+            health_warnings.append(
+                f"Toàn bộ {knowledge_chunks_count} đoạn tri thức RAG hiện đang ở trạng thái ĐÃ TẮT. Hãy vào tab 'Kho Tri thức & RAG' để kích hoạt lại."
             )
 
         tools_res = await db.execute(
@@ -426,7 +439,10 @@ async def syragent_diagnose_service(
         "agent_configured": agent is not None,
         "llm_provider": agent.llm_provider if agent else None,
         "llm_model": agent.model_name if agent else None,
+        "temperature": agent.temperature if agent else None,
+        "has_custom_system_prompt": bool(agent and agent.system_prompt and agent.system_prompt.strip()),
         "knowledge_chunks_count": knowledge_chunks_count,
+        "active_knowledge_chunks_count": active_knowledge_chunks_count,
         "knowledge_documents": knowledge_sources,
         "active_tools_count": active_tools_count,
         "active_tools": active_tools_list,

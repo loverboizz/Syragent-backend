@@ -39,7 +39,28 @@ class ConversationSession(Base):
         String(100),
         nullable=False,
         index=True,
-        comment="Anonymous visitor unique identifier generated on client browser",
+        comment="Anonymous visitor ID or 'ext_user:<sub_id>' for verified enterprise end-users",
+    )
+    external_user_id: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        index=True,
+        comment="Verified end-user ID (`sub`) from enterprise identity JWT",
+    )
+    external_user_name: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="Verified end-user display name from enterprise identity JWT",
+    )
+    external_user_email: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="Verified end-user email from enterprise identity JWT",
+    )
+    external_user_role: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="Verified end-user role from enterprise identity JWT (e.g., customer, staff)",
     )
     title: Mapped[str | None] = mapped_column(
         String(255),
@@ -137,6 +158,12 @@ class ChatMessageRecord(Base):
         JSONB,
         nullable=True,
         comment="Chi tiết tiến trình ReAct: Reasoning, Tool Call, Status, Latency",
+    )
+    feedback: Mapped[str | None] = mapped_column(
+        String(16),
+        nullable=True,
+        default=None,
+        comment="Customer rating on assistant message: 'up' | 'down' | None",
     )
 
     # --- Timestamps ---

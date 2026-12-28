@@ -10,6 +10,7 @@ Enforces:
   - Structured error handling (Timeout, 404, 500)
 """
 
+import json
 import time
 from typing import Any
 from urllib.parse import quote
@@ -17,13 +18,47 @@ import httpx
 
 from app.core.security import decrypt_headers
 from app.models.agent_tool import AgentTool, HttpMethod
+from app.services.identity_service import VerifiedEndUser, sign_outbound_tool_headers
 from app.services.tool_validator import truncate_payload, validate_endpoint_url
+
+_IDENTITY_PLACEHOLDERS = ("{{$user_id}}", "{{$user_email}}", "{{$user_role}}")
+
+
+def _contains_identity_placeholder(value: Any) -> bool:
+    if isinstance(value, str):
+        return any(tok in value for tok in _IDENTITY_PLACEHOLDERS)
+    if isinstance(value, dict):
+        return any(_contains_identity_placeholder(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_contains_identity_placeholder(v) for v in value)
+    return False
+
+
+def _replace_identity_placeholders(value: Any, user: VerifiedEndUser, *, url_encode: bool = False) -> Any:
+    def _val(raw: str | None) -> str:
+        s = raw or ""
+        return quote(s, safe="") if url_encode else s
+
+    if isinstance(value, str):
+        return (
+            value.replace("{{$user_id}}", _val(user.user_id))
+            .replace("{{$user_email}}", _val(user.email))
+            .replace("{{$user_role}}", _val(user.role))
+        )
+    if isinstance(value, dict):
+        return {k: _replace_identity_placeholders(v, user, url_encode=url_encode) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_replace_identity_placeholders(v, user, url_encode=url_encode) for v in value]
+    return value
 
 
 async def execute_tool(
     tool: AgentTool,
     arguments: dict[str, Any],
     timeout: float = 6.0,
+    *,
+    verified_user: VerifiedEndUser | None = None,
+    identity_secret: str | None = None,
 ) -> dict[str, Any]:
     """
     Execute an enterprise API tool with given arguments.
@@ -125,7 +160,7 @@ async def execute_tool(
             # Fall back to standard HTTP execution below
             pass
 
-    # 3. Validate outbound endpoint URL (defense-in-depth Anti-SSRF) & safely URL-encode path params
+    # 3. Validate outbound endpoint URL (defense-in-depth Anti-SSRF) & resolve Zero-Trust identity variables
     endpoint_url = tool.endpoint_url or ""
     url_ok, url_err = validate_endpoint_url(endpoint_url)
     if not url_ok:
@@ -138,27 +173,58 @@ async def execute_tool(
             "error": url_err or "URL công cụ không hợp lệ.",
         }
 
+    needs_verified_user = _contains_identity_placeholder(endpoint_url) or _contains_identity_placeholder(args)
+    if needs_verified_user and verified_user is None:
+        elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+        return {
+            "success": False,
+            "status_code": 401,
+            "data": None,
+            "latency_ms": elapsed,
+            "error": "Công cụ này yêu cầu người dùng đã đăng nhập xác thực danh tính trên hệ thống doanh nghiệp. Hãy mời khách hàng đăng nhập trước.",
+        }
+
+    # Server-side substitution of {{$user_id}}, {{$user_email}}, {{$user_role}} BEFORE LLM argument interpolation
+    if verified_user is not None:
+        endpoint_url = _replace_identity_placeholders(endpoint_url, verified_user, url_encode=True)
+        args = _replace_identity_placeholders(args, verified_user, url_encode=False)
+
     for key in list(args.keys()):
         placeholder = f"{{{key}}}"
         if placeholder in endpoint_url:
             encoded_val = quote(str(args.pop(key)), safe="")
             endpoint_url = endpoint_url.replace(placeholder, encoded_val)
 
-    # 3. Perform HTTP request via httpx
+    # 4. Perform HTTP request via httpx (attaching signed end-user identity headers when verified)
     method_str = tool.http_method.value if isinstance(tool.http_method, HttpMethod) else str(tool.http_method)
+    uses_json_body = method_str not in ("GET", "DELETE")
+    body_bytes = (
+        json.dumps(args, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if uses_json_body
+        else b""
+    )
+    if verified_user is not None:
+        signed_headers = sign_outbound_tool_headers(
+            secret=identity_secret,
+            user=verified_user,
+            body_bytes=body_bytes,
+        )
+        headers.update(signed_headers)
+    if uses_json_body:
+        headers.setdefault("Content-Type", "application/json")
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             if method_str == "GET":
                 response = await client.get(endpoint_url, params=args, headers=headers)
             elif method_str == "POST":
-                response = await client.post(endpoint_url, json=args, headers=headers)
+                response = await client.post(endpoint_url, content=body_bytes, headers=headers)
             elif method_str == "PUT":
-                response = await client.put(endpoint_url, json=args, headers=headers)
+                response = await client.put(endpoint_url, content=body_bytes, headers=headers)
             elif method_str == "DELETE":
                 response = await client.delete(endpoint_url, params=args, headers=headers)
             else:
-                response = await client.request(method_str, endpoint_url, json=args, headers=headers)
+                response = await client.request(method_str, endpoint_url, content=body_bytes, headers=headers)
 
             elapsed = round((time.perf_counter() - start_time) * 1000, 2)
 

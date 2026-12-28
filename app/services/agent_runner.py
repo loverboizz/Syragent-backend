@@ -188,6 +188,9 @@ async def _run_single_tool(
     arguments: dict[str, Any],
     tool_map: dict[str, AgentTool],
     trace: TraceCollector,
+    *,
+    verified_user: Any = None,
+    identity_secret: str | None = None,
 ) -> Any:
     """Validate arguments and execute a single tool through the Action Gateway."""
     tool = tool_map.get(tool_name)
@@ -200,7 +203,13 @@ async def _run_single_tool(
     if not valid:
         return {"error": f"Lỗi tham số: {val_err}. Vui lòng tự sửa lại tham số hoặc hỏi lại khách."}
 
-    exec_res = await execute_tool(tool, arguments, timeout=6.0)
+    exec_res = await execute_tool(
+        tool,
+        arguments,
+        timeout=6.0,
+        verified_user=verified_user,
+        identity_secret=identity_secret,
+    )
     trace.add_tool_call(
         tool_name=tool.name,
         endpoint=tool.endpoint_url,
@@ -227,6 +236,8 @@ async def run_react_agent_gemini(
     messages: list[dict[str, str]] | None = None,
     temperature: float = 0.3,
     timeout_seconds: float = 45.0,
+    verified_user: Any = None,
+    identity_secret: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Executes ReAct reasoning loop with Google Gemini API using native systemInstruction:
@@ -360,7 +371,14 @@ async def run_react_agent_gemini(
                         f"Kích hoạt công cụ '{tool_name}' với tham số: {json.dumps(arguments, ensure_ascii=False)}",
                         call_latency,
                     )
-                    observation = await _run_single_tool(tool_name, arguments, tool_map, trace)
+                    observation = await _run_single_tool(
+                        tool_name,
+                        arguments,
+                        tool_map,
+                        trace,
+                        verified_user=verified_user,
+                        identity_secret=identity_secret,
+                    )
                     fn_response_payload: dict[str, Any] = {
                         "name": tool_name,
                         "response": {"output": observation},
@@ -415,6 +433,8 @@ async def run_react_agent_openai(
     messages: list[dict[str, str]] | None = None,
     temperature: float = 0.3,
     timeout_seconds: float = 45.0,
+    verified_user: Any = None,
+    identity_secret: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Executes ReAct reasoning loop on any OpenAI-compatible Chat Completions endpoint
@@ -563,7 +583,14 @@ async def run_react_agent_openai(
                         trace.add_validation(tool_name, False, parse_err)
                         observation: Any = {"error": parse_err}
                     else:
-                        observation = await _run_single_tool(tool_name, arguments, tool_map, trace)
+                        observation = await _run_single_tool(
+                        tool_name,
+                        arguments,
+                        tool_map,
+                        trace,
+                        verified_user=verified_user,
+                        identity_secret=identity_secret,
+                    )
 
                     chat_messages.append({
                         "role": "tool",

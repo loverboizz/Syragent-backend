@@ -59,6 +59,7 @@ class ServiceUpdate(BaseModel):
     service_url: HttpUrl | None = None
     is_active: bool | None = None
     widget_config: dict | None = None
+    require_verified_identity: bool | None = None
 
 
 class ServiceWidgetConfigUpdate(BaseModel):
@@ -84,10 +85,20 @@ class ServiceResponse(BaseModel):
     is_active: bool
     widget_config: dict | None = None
     monthly_token_limit: int | None = None
+    require_verified_identity: bool = False
     created_at: datetime
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class ServiceIdentityConfigResponse(BaseModel):
+    """Per-service enterprise identity verification configuration (gated by service:update)."""
+
+    service_id: uuid.UUID
+    service_code: str
+    identity_secret: str
+    require_verified_identity: bool = False
 
 
 from app.schemas.agent import AgentResponse  # noqa: E402

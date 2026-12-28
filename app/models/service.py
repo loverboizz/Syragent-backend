@@ -9,7 +9,7 @@ Each Service has a dedicated AI Agent (1-to-1).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, String, Boolean, DateTime, ForeignKey, func
+from sqlalchemy import BigInteger, String, Boolean, DateTime, ForeignKey, Text, func
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -68,6 +68,19 @@ class Service(Base):
         nullable=True,
         default=None,
         comment="Optional per-service monthly token limit (NULL = inherit company quota)",
+    )
+    encrypted_identity_secret: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default=None,
+        comment="Fernet-encrypted HS256/HMAC secret used to verify enterprise end-user identity JWTs and sign outbound tool calls",
+    )
+    require_verified_identity: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="false",
+        comment="When True, public widget endpoints require a valid X-Syragent-Identity JWT",
     )
 
     # --- Timestamps ---

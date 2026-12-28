@@ -10,6 +10,7 @@ Handles:
 import math
 import threading
 import time
+import uuid
 from collections import OrderedDict, deque
 from urllib.parse import urlparse
 from typing import Annotated
@@ -30,8 +31,24 @@ from app.models.usage import UsageOperationType
 from app.models.user import User
 from app.models.conversation import ConversationSession, ChatMessageRecord
 from app.schemas.document import RAGQueryRequest, RAGQueryResponse
-from app.schemas.conversation import VisitorHistoryResponse, ChatMessageResponse
-from app.services.rag_service import answer_rag_query, stream_rag_query
+from app.schemas.conversation import (
+    ChatMessageResponse,
+    MessageFeedbackRequest,
+    MessageFeedbackResponse,
+    VisitorHistoryResponse,
+)
+from app.services.identity_service import (
+    IdentityVerificationError,
+    VerifiedEndUser,
+    decrypt_identity_secret,
+    format_verified_user_runtime_context,
+    verify_enterprise_identity_token,
+)
+from app.services.rag_service import (
+    answer_rag_query,
+    stream_rag_query,
+    summarize_earlier_turns,
+)
 from app.services.usage_service import check_quota_allowed, record_usage
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
@@ -213,6 +230,42 @@ def _verify_origin_whitelist(
     return caller_host == allowed_host
 
 
+def _resolve_enterprise_identity(
+    service: Service,
+    x_syragent_identity: str | None,
+) -> tuple[VerifiedEndUser | None, str | None]:
+    """
+    Verify optional/required `X-Syragent-Identity` HS256 JWT against the Service's
+    decrypted `identity_secret`. Returns `(verified_user, plain_identity_secret)`.
+    Raises HTTP 401 on invalid/expired token or missing token when `require_verified_identity=True`.
+    """
+    plain_secret = decrypt_identity_secret(getattr(service, "encrypted_identity_secret", None))
+    raw_token = (x_syragent_identity or "").strip()
+
+    if raw_token:
+        if not plain_secret:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Dịch vụ chưa cấu hình khóa xác thực danh tính (Identity Secret).",
+            )
+        try:
+            verified = verify_enterprise_identity_token(raw_token, plain_secret)
+            return verified, plain_secret
+        except IdentityVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=str(exc),
+            ) from exc
+
+    if getattr(service, "require_verified_identity", False):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Dịch vụ này yêu cầu xác thực danh tính người dùng (X-Syragent-Identity) trước khi trò chuyện.",
+        )
+
+    return None, plain_secret
+
+
 @router.post(
     "/{service_code}",
     response_model=RAGQueryResponse,
@@ -226,6 +279,7 @@ async def chat_with_service_agent(
     origin: Annotated[str | None, Header()] = None,
     referer: Annotated[str | None, Header()] = None,
     authorization: Annotated[str | None, Header()] = None,
+    x_syragent_identity: Annotated[str | None, Header(alias="X-Syragent-Identity")] = None,
 ):
     """
     Public Chat Endpoint:
@@ -264,6 +318,9 @@ async def chat_with_service_agent(
                 detail="Request origin is not authorized to interact with this service widget.",
             )
 
+    # 2.5. Verify Enterprise End-User Identity JWT (if provided or required)
+    verified_user, identity_secret = _resolve_enterprise_identity(service, x_syragent_identity)
+
     # 3. Verify Agent configuration
     agent = service.agent
     if not agent:
@@ -289,8 +346,11 @@ async def chat_with_service_agent(
             detail=quota_reason or "Dịch vụ đã vượt quá hạn mức sử dụng AI trong tháng này.",
         )
 
-    # 4. Run RAG Pipeline (with automatic logged-in Syragent user context if token provided)
+    # 4. Run RAG Pipeline (with automatic Syragent dashboard or verified enterprise user context)
     user_ctx = await _build_authenticated_user_context(authorization, db)
+    verified_ctx = format_verified_user_runtime_context(verified_user) if verified_user else ""
+    ctx_parts = [p for p in (user_ctx, verified_ctx) if p]
+    combined_ctx = "\n\n".join(ctx_parts) if ctx_parts else None
 
     try:
         answer, sources, traces = await answer_rag_query(
@@ -301,7 +361,9 @@ async def chat_with_service_agent(
             company_id=service.company_id,
             service_id=service.id,
             operation_type=UsageOperationType.CHAT_SYNC.value,
-            runtime_context=user_ctx or None,
+            runtime_context=combined_ctx,
+            verified_user=verified_user,
+            identity_secret=identity_secret,
         )
     except Exception as exc:
         if settings.is_development:
@@ -330,6 +392,7 @@ async def chat_stream_with_service_agent(
     origin: Annotated[str | None, Header()] = None,
     referer: Annotated[str | None, Header()] = None,
     authorization: Annotated[str | None, Header()] = None,
+    x_syragent_identity: Annotated[str | None, Header(alias="X-Syragent-Identity")] = None,
 ):
     """
     Real-Time Streaming Chat Endpoint (Server-Sent Events):
@@ -367,6 +430,9 @@ async def chat_stream_with_service_agent(
                 detail="Request origin is not authorized to interact with this service widget.",
             )
 
+    # 2.5. Verify Enterprise End-User Identity JWT (if provided or required)
+    verified_user, identity_secret = _resolve_enterprise_identity(service, x_syragent_identity)
+
     # 3. Verify Agent configuration
     agent = service.agent
     if not agent:
@@ -403,11 +469,14 @@ async def chat_stream_with_service_agent(
             detail=quota_reason or "Dịch vụ đã vượt quá hạn mức sử dụng AI trong tháng này.",
         )
 
-    # 4. Manage Session and Conversation History
-    visitor_id = (payload.visitor_id or "").strip()
-    if not visitor_id:
-        import uuid as _uuid
-        visitor_id = f"visitor_{_uuid.uuid4().hex[:12]}"
+    # 4. Manage Session and Conversation History (verified users lock to ext_user:{sub})
+    if verified_user:
+        visitor_id = verified_user.session_visitor_key
+    else:
+        visitor_id = (payload.visitor_id or "").strip()
+        if not visitor_id:
+            import uuid as _uuid
+            visitor_id = f"visitor_{_uuid.uuid4().hex[:12]}"
 
     # Find existing session for this (service_id, visitor_id)
     session_stmt = (
@@ -424,6 +493,10 @@ async def chat_stream_with_service_agent(
         session = ConversationSession(
             service_id=service.id,
             visitor_id=visitor_id,
+            external_user_id=verified_user.user_id if verified_user else None,
+            external_user_name=verified_user.name if verified_user else None,
+            external_user_email=verified_user.email if verified_user else None,
+            external_user_role=verified_user.role if verified_user else None,
             title=payload.question[:120].strip(),
             status="active",
             message_count=1,
@@ -432,19 +505,35 @@ async def chat_stream_with_service_agent(
         await db.flush()
     else:
         session.message_count += 1
+        if verified_user:
+            session.external_user_id = verified_user.user_id
+            if verified_user.name:
+                session.external_user_name = verified_user.name
+            if verified_user.email:
+                session.external_user_email = verified_user.email
+            if verified_user.role:
+                session.external_user_role = verified_user.role
         if not session.title or session.title.startswith("Khách #"):
             session.title = payload.question[:120].strip()
 
-    # Load last 6 messages for multi-turn context
+    # Load up to 24 recent messages: keep newest 6 in active chat_history,
+    # and condense older turns into a zero-latency summary so long sessions don't lose early facts.
     history_stmt = (
         select(ChatMessageRecord)
         .where(ChatMessageRecord.session_id == session.id)
         .order_by(ChatMessageRecord.created_at.desc())
-        .limit(6)
+        .limit(24)
     )
     history_res = await db.execute(history_stmt)
     prior_records = list(reversed(history_res.scalars().all()))
-    chat_history = [{"role": m.role, "content": m.content} for m in prior_records]
+    if len(prior_records) > 6:
+        earlier_turns = [{"role": m.role, "content": m.content} for m in prior_records[:-6]]
+        recent_records = prior_records[-6:]
+    else:
+        earlier_turns = []
+        recent_records = prior_records
+    chat_history = [{"role": m.role, "content": m.content} for m in recent_records]
+    earlier_summary = summarize_earlier_turns(earlier_turns)
 
     # Save user message
     user_record = ChatMessageRecord(
@@ -462,9 +551,9 @@ async def chat_stream_with_service_agent(
         full_text: str,
         cited_sources: list[str],
         traces: dict | None = None,
-    ):
+    ) -> str | None:
         if not full_text:
-            return
+            return None
         from app.core.database import async_session_factory
         from sqlalchemy import update
         async with async_session_factory() as s_db:
@@ -487,9 +576,13 @@ async def chat_stream_with_service_agent(
             )
             await s_db.execute(sess_update)
             await s_db.commit()
+            return str(assistant_record.id)
 
-    # 5. Stream RAG Pipeline (with automatic logged-in Syragent user context if token provided)
+    # 5. Stream RAG Pipeline (with automatic dashboard user context, verified enterprise user & summary)
     user_ctx = await _build_authenticated_user_context(authorization, db)
+    verified_ctx = format_verified_user_runtime_context(verified_user) if verified_user else ""
+    runtime_ctx_parts = [p for p in (user_ctx, verified_ctx, earlier_summary) if p]
+    combined_runtime_ctx = "\n\n".join(runtime_ctx_parts) if runtime_ctx_parts else None
 
     return StreamingResponse(
         stream_rag_query(
@@ -502,7 +595,9 @@ async def chat_stream_with_service_agent(
             company_id=service.company_id,
             service_id=service.id,
             operation_type=UsageOperationType.CHAT_STREAM.value,
-            runtime_context=user_ctx or None,
+            runtime_context=combined_runtime_ctx,
+            verified_user=verified_user,
+            identity_secret=identity_secret,
         ),
         media_type="text/event-stream",
         headers={
@@ -520,14 +615,15 @@ async def chat_stream_with_service_agent(
 )
 async def get_visitor_chat_history(
     service_code: str,
-    visitor_id: str,
     db: Annotated[AsyncSession, Depends(get_db)],
+    visitor_id: str = "",
     origin: Annotated[str | None, Header()] = None,
     referer: Annotated[str | None, Header()] = None,
+    x_syragent_identity: Annotated[str | None, Header(alias="X-Syragent-Identity")] = None,
 ):
     """
     Public endpoint for widget.js to restore previous conversation messages
-    when returning to the site.
+    when returning to the site (cross-device when X-Syragent-Identity JWT is provided).
     """
     query = select(Service).where(Service.code == service_code)
     result = await db.execute(query)
@@ -545,7 +641,10 @@ async def get_visitor_chat_history(
             detail="Forbidden: Domain not whitelisted.",
         )
 
-    if not visitor_id or not visitor_id.strip():
+    verified_user, _ = _resolve_enterprise_identity(service, x_syragent_identity)
+    effective_visitor_id = verified_user.session_visitor_key if verified_user else (visitor_id or "").strip()
+
+    if not effective_visitor_id:
         return VisitorHistoryResponse(session_id=None, status="active", messages=[])
 
     session_stmt = (
@@ -553,7 +652,7 @@ async def get_visitor_chat_history(
         .options(selectinload(ConversationSession.messages))
         .where(
             ConversationSession.service_id == service.id,
-            ConversationSession.visitor_id == visitor_id.strip(),
+            ConversationSession.visitor_id == effective_visitor_id,
         )
     )
     session_res = await db.execute(session_stmt)
@@ -573,11 +672,80 @@ async def get_visitor_chat_history(
                 role=m.role,
                 content=m.content,
                 sources=m.sources,
+                feedback=m.feedback,
                 created_at=m.created_at,
             )
             for m in sorted_messages
         ],
     )
+
+
+@router.post(
+    "/{service_code}/messages/{message_id}/feedback",
+    response_model=MessageFeedbackResponse,
+    summary="Public endpoint: Submit thumbs-up / thumbs-down feedback on an assistant reply",
+)
+async def submit_message_feedback(
+    service_code: str,
+    message_id: uuid.UUID,
+    payload: MessageFeedbackRequest,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    origin: Annotated[str | None, Header()] = None,
+    referer: Annotated[str | None, Header()] = None,
+    x_syragent_identity: Annotated[str | None, Header(alias="X-Syragent-Identity")] = None,
+):
+    """
+    Allow widget visitors to rate an assistant message ('up', 'down', or null to clear).
+    Strictly validates service status, Origin whitelist (in production), and visitor/verified ownership.
+    """
+    _enforce_chat_rate_limit(request, service_code)
+
+    svc_res = await db.execute(select(Service).where(Service.code == service_code))
+    service = svc_res.scalar_one_or_none()
+    if not service or not service.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Service not found or inactive.",
+        )
+
+    if not settings.is_development:
+        if not _verify_origin_whitelist(origin, referer, service.service_url):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Domain not whitelisted.",
+            )
+
+    verified_user, _ = _resolve_enterprise_identity(service, x_syragent_identity)
+    effective_visitor_id = verified_user.session_visitor_key if verified_user else (payload.visitor_id or "").strip()
+    if not effective_visitor_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing visitor_id or X-Syragent-Identity.",
+        )
+
+    msg_stmt = (
+        select(ChatMessageRecord)
+        .join(ConversationSession, ChatMessageRecord.session_id == ConversationSession.id)
+        .where(
+            ChatMessageRecord.id == message_id,
+            ConversationSession.service_id == service.id,
+            ConversationSession.visitor_id == effective_visitor_id,
+            ChatMessageRecord.role == "assistant",
+        )
+    )
+    msg_res = await db.execute(msg_stmt)
+    msg = msg_res.scalar_one_or_none()
+    if not msg:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Message not found for this visitor session.",
+        )
+
+    msg.feedback = payload.feedback
+    await db.commit()
+
+    return MessageFeedbackResponse(message_id=msg.id, feedback=msg.feedback)
 
 
 @router.get(

@@ -163,20 +163,40 @@
         background: #10b981;
         display: inline-block;
       }
+      .ai-widget-header-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .ai-widget-icon-btn,
       .ai-widget-close {
         background: transparent;
         border: none;
         color: #ffffff;
         cursor: pointer;
         font-size: 20px;
-        padding: 4px 8px;
+        width: 30px;
+        height: 30px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
         border-radius: 6px;
-        opacity: 0.8;
-        transition: opacity 0.2s;
+        opacity: 0.85;
+        transition: opacity 0.2s, background 0.2s;
       }
+      .ai-widget-icon-btn:hover,
       .ai-widget-close:hover {
         opacity: 1;
-        background: rgba(255, 255, 255, 0.15);
+        background: rgba(255, 255, 255, 0.16);
+      }
+      .ai-widget-icon-btn svg {
+        width: 16px;
+        height: 16px;
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
       }
 
       .ai-widget-body {
@@ -218,6 +238,57 @@
         font-size: 11px;
         color: #64748b;
       }
+      .ai-msg-feedback {
+        margin-top: 8px;
+        padding-top: 6px;
+        border-top: 1px solid #f1f5f9;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 6px;
+      }
+      .ai-fb-label {
+        font-size: 10.5px;
+        color: #94a3b8;
+        margin-right: auto;
+      }
+      .ai-fb-btn {
+        background: transparent;
+        border: 1px solid #e2e8f0;
+        color: #64748b;
+        cursor: pointer;
+        border-radius: 6px;
+        padding: 3px 6px;
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        font-size: 11px;
+        transition: all 0.15s ease;
+      }
+      .ai-fb-btn:hover {
+        border-color: #cbd5e1;
+        color: #0f172a;
+        background: #f8fafc;
+      }
+      .ai-fb-btn.active-up {
+        border-color: #a7f3d0;
+        background: #ecfdf5;
+        color: #047857;
+      }
+      .ai-fb-btn.active-down {
+        border-color: #fecdd3;
+        background: #fff1f2;
+        color: #be123c;
+      }
+      .ai-fb-btn svg {
+        width: 13px;
+        height: 13px;
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
 
       .ai-typing {
         display: none;
@@ -226,18 +297,32 @@
         padding: 10px 14px;
         border-radius: 14px;
         border: 1px solid #e2e8f0;
+        gap: 8px;
+        align-items: center;
+      }
+      .ai-typing-dots {
+        display: flex;
         gap: 4px;
         align-items: center;
       }
-      .ai-typing span {
+      .ai-typing-dots span {
         width: 6px;
         height: 6px;
         background: #94a3b8;
         border-radius: 50%;
         animation: ai-blink 1.2s infinite ease-in-out both;
       }
-      .ai-typing span:nth-child(1) { animation-delay: -0.32s; }
-      .ai-typing span:nth-child(2) { animation-delay: -0.16s; }
+      .ai-typing-dots span:nth-child(1) { animation-delay: -0.32s; }
+      .ai-typing-dots span:nth-child(2) { animation-delay: -0.16s; }
+      .ai-typing-text {
+        font-size: 12px;
+        color: #475569;
+        font-weight: 500;
+        display: none;
+      }
+      .ai-typing-text.visible {
+        display: inline;
+      }
       @keyframes ai-blink {
         0%, 80%, 100% { transform: scale(0); }
         40% { transform: scale(1); }
@@ -343,17 +428,26 @@
               <div class="ai-widget-status" id="ai-widget-status">Trực tuyến • Sẵn sàng hỗ trợ</div>
             </div>
           </div>
-          <button class="ai-widget-close" id="ai-widget-close-btn">&times;</button>
+          <div class="ai-widget-header-actions">
+            <button class="ai-widget-icon-btn" id="ai-widget-reset-btn" type="button" title="Bắt đầu cuộc trò chuyện mới" aria-label="Cuộc trò chuyện mới">
+              <svg viewBox="0 0 24 24">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                <path d="M3 3v5h5" />
+              </svg>
+            </button>
+            <button class="ai-widget-close" id="ai-widget-close-btn" type="button" title="Đóng khung chat" aria-label="Đóng">&times;</button>
+          </div>
         </div>
         <div class="ai-widget-body" id="ai-widget-msgs">
-          <div class="ai-msg ai-msg-bot">
+          <div class="ai-msg ai-msg-bot" id="ai-widget-welcome-msg">
             <div id="ai-widget-initial-greeting">
               Xin chào Quý khách! 👋 Em là Trợ lý AI của dịch vụ. Quý khách cần hỗ trợ thông tin gì về quy trình, báo giá hoặc kỹ thuật của dịch vụ này ạ?
             </div>
             <div class="ai-starter-prompts" id="ai-widget-starter-chips"></div>
           </div>
           <div class="ai-typing" id="ai-widget-typing">
-            <span></span><span></span><span></span>
+            <div class="ai-typing-dots"><span></span><span></span><span></span></div>
+            <div class="ai-typing-text" id="ai-widget-typing-text"></div>
           </div>
         </div>
         <form class="ai-widget-footer" id="ai-widget-form">
@@ -372,24 +466,77 @@
     const btn = document.getElementById("ai-widget-btn");
     const win = document.getElementById("ai-widget-win");
     const closeBtn = document.getElementById("ai-widget-close-btn");
+    const resetBtn = document.getElementById("ai-widget-reset-btn");
     const form = document.getElementById("ai-widget-form");
     const input = document.getElementById("ai-widget-input");
     const msgs = document.getElementById("ai-widget-msgs");
     const typing = document.getElementById("ai-widget-typing");
+    const typingText = document.getElementById("ai-widget-typing-text");
+    const welcomeMsg = document.getElementById("ai-widget-welcome-msg");
 
     let isOpen = false;
 
-    // Persistent Visitor ID (stored per domain in localStorage)
+    function showTyping(statusText) {
+      typing.style.display = "flex";
+      if (typingText) {
+        if (statusText && statusText.trim()) {
+          typingText.textContent = statusText.trim();
+          typingText.classList.add("visible");
+        } else {
+          typingText.textContent = "";
+          typingText.classList.remove("visible");
+        }
+      }
+      msgs.scrollTop = msgs.scrollHeight;
+    }
+
+    function hideTyping() {
+      typing.style.display = "none";
+      if (typingText) {
+        typingText.textContent = "";
+        typingText.classList.remove("visible");
+      }
+    }
+
+    // Persistent Visitor ID (stored per domain in localStorage) & Enterprise Identity Token (sessionStorage)
     const VISITOR_KEY = "ai_widget_visitor_id";
+    const IDENTITY_KEY = `ai_widget_identity_token:${serviceCode}`;
+    function generateVisitorId() {
+      return "vis_" + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+    }
     let visitorId = "";
     try {
       visitorId = localStorage.getItem(VISITOR_KEY) || "";
       if (!visitorId) {
-        visitorId = "vis_" + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+        visitorId = generateVisitorId();
         localStorage.setItem(VISITOR_KEY, visitorId);
       }
     } catch (e) {
       visitorId = "vis_fallback_" + Date.now();
+    }
+
+    let identityToken = (currentScript && currentScript.getAttribute("data-identity-token")) || "";
+    if (identityToken) {
+      try {
+        sessionStorage.setItem(IDENTITY_KEY, identityToken);
+      } catch (_e) {
+        // Ignore storage restrictions
+      }
+    } else {
+      try {
+        identityToken = sessionStorage.getItem(IDENTITY_KEY) || "";
+      } catch (_e) {
+        identityToken = "";
+      }
+    }
+
+    function clearChatMessages() {
+      Array.from(msgs.children).forEach((child) => {
+        if (child !== welcomeMsg && child !== typing) {
+          child.remove();
+        }
+      });
+      hideTyping();
     }
 
     function toggleChat(openState) {
@@ -405,22 +552,89 @@
     btn.addEventListener("click", () => toggleChat());
     closeBtn.addEventListener("click", () => toggleChat(false));
 
-    // Restore conversation history when returning
+    // Start a brand-new conversation session without deleting old transcript in Admin DB
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        if (isSending) return;
+        if (!identityToken) {
+          visitorId = generateVisitorId();
+          try {
+            localStorage.setItem(VISITOR_KEY, visitorId);
+          } catch (_e) {
+            // Ignore storage restrictions
+          }
+        }
+        clearChatMessages();
+        input.value = "";
+        input.focus();
+      });
+    }
+
+    // Restore conversation history when returning (or after identify())
     async function loadChatHistory() {
       try {
-        const res = await fetch(`${apiBase}/api/v1/chat/${serviceCode}/history?visitor_id=${encodeURIComponent(visitorId)}`);
+        const histHeaders = {};
+        if (identityToken) {
+          histHeaders["X-Syragent-Identity"] = identityToken;
+        }
+        const res = await fetch(
+          `${apiBase}/api/v1/chat/${serviceCode}/history?visitor_id=${encodeURIComponent(visitorId)}`,
+          { headers: histHeaders }
+        );
         if (!res.ok) return;
         const data = await res.json();
+        clearChatMessages();
         if (data && data.messages && data.messages.length > 0) {
           data.messages.forEach((msg) => {
             const sourcesList = (msg.sources || []).map((s) => (typeof s === "string" ? s : (s.source || ""))).filter(Boolean);
-            appendMessage(msg.content, msg.role === "user", sourcesList);
+            appendMessage(msg.content, msg.role === "user", sourcesList, msg.id, msg.feedback || null);
           });
         }
       } catch (e) {
         // Silently skip if history unavailable
       }
     }
+
+    // Public Enterprise JS SDK: window.SyragentWidget.identify() & logout()
+    window.SyragentWidget = {
+      identify: async function (opts) {
+        const token = typeof opts === "string" ? opts : (opts && (opts.identity_token || opts.token)) || "";
+        identityToken = String(token).trim();
+        try {
+          if (identityToken) {
+            sessionStorage.setItem(IDENTITY_KEY, identityToken);
+          } else {
+            sessionStorage.removeItem(IDENTITY_KEY);
+          }
+        } catch (_e) {
+          // Ignore storage restrictions
+        }
+        clearChatMessages();
+        await loadChatHistory();
+      },
+      logout: function () {
+        identityToken = "";
+        try {
+          sessionStorage.removeItem(IDENTITY_KEY);
+        } catch (_e) {
+          // Ignore storage restrictions
+        }
+        visitorId = generateVisitorId();
+        try {
+          localStorage.setItem(VISITOR_KEY, visitorId);
+        } catch (_e) {
+          // Ignore storage restrictions
+        }
+        clearChatMessages();
+        input.value = "";
+      },
+      open: function () {
+        toggleChat(true);
+      },
+      close: function () {
+        toggleChat(false);
+      },
+    };
 
     // Dynamic customization loader from Server
     async function loadWidgetConfig() {
@@ -503,7 +717,83 @@
         .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>");
     }
 
-    function appendMessage(text, isUser, sources = []) {
+    function attachFeedbackBar(msgEl, messageId, initialFeedback = null) {
+      if (!msgEl || !messageId) return;
+      const existing = msgEl.querySelector(".ai-msg-feedback");
+      if (existing) existing.remove();
+
+      let currentFeedback = initialFeedback;
+      const bar = document.createElement("div");
+      bar.className = "ai-msg-feedback";
+
+      const label = document.createElement("span");
+      label.className = "ai-fb-label";
+
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "ai-fb-btn";
+      upBtn.title = "Câu trả lời hữu ích";
+      upBtn.setAttribute("aria-label", "Hữu ích");
+      upBtn.innerHTML = `<svg viewBox="0 0 24 24"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>`;
+
+      const downBtn = document.createElement("button");
+      downBtn.type = "button";
+      downBtn.className = "ai-fb-btn";
+      downBtn.title = "Câu trả lời chưa chính xác";
+      downBtn.setAttribute("aria-label", "Chưa hữu ích");
+      downBtn.innerHTML = `<svg viewBox="0 0 24 24"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/></svg>`;
+
+      function syncButtons() {
+        upBtn.classList.toggle("active-up", currentFeedback === "up");
+        downBtn.classList.toggle("active-down", currentFeedback === "down");
+        if (currentFeedback === "up") {
+          label.textContent = "Cảm ơn đánh giá của bạn";
+        } else if (currentFeedback === "down") {
+          label.textContent = "Đã ghi nhận góp ý";
+        } else {
+          label.textContent = "Hữu ích?";
+        }
+      }
+
+      async function sendFeedback(targetVal) {
+        const nextVal = currentFeedback === targetVal ? null : targetVal;
+        const prevVal = currentFeedback;
+        currentFeedback = nextVal;
+        syncButtons();
+        try {
+          const fbHeaders = { "Content-Type": "application/json" };
+          if (identityToken) {
+            fbHeaders["X-Syragent-Identity"] = identityToken;
+          }
+          const res = await fetch(
+            `${apiBase}/api/v1/chat/${serviceCode}/messages/${encodeURIComponent(messageId)}/feedback`,
+            {
+              method: "POST",
+              headers: fbHeaders,
+              body: JSON.stringify({ visitor_id: visitorId, feedback: nextVal }),
+            }
+          );
+          if (!res.ok) {
+            currentFeedback = prevVal;
+            syncButtons();
+          }
+        } catch (_err) {
+          currentFeedback = prevVal;
+          syncButtons();
+        }
+      }
+
+      upBtn.addEventListener("click", () => sendFeedback("up"));
+      downBtn.addEventListener("click", () => sendFeedback("down"));
+
+      syncButtons();
+      bar.appendChild(label);
+      bar.appendChild(upBtn);
+      bar.appendChild(downBtn);
+      msgEl.appendChild(bar);
+    }
+
+    function appendMessage(text, isUser, sources = [], messageId = null, feedback = null) {
       const msgEl = document.createElement("div");
       msgEl.className = `ai-msg ${isUser ? "ai-msg-user" : "ai-msg-bot"}`;
       msgEl.innerHTML = formatMarkdown(text);
@@ -513,6 +803,10 @@
         srcEl.className = "ai-msg-sources";
         srcEl.textContent = `📚 Nguồn tham khảo: ${sources.join(", ")}`;
         msgEl.appendChild(srcEl);
+      }
+
+      if (!isUser && messageId) {
+        attachFeedbackBar(msgEl, messageId, feedback);
       }
 
       msgs.insertBefore(msgEl, typing);
@@ -535,14 +829,14 @@
       input.value = "";
 
       // Show typing indicator
-      typing.style.display = "flex";
-      msgs.scrollTop = msgs.scrollHeight;
+      showTyping("");
 
       // Create Bot message placeholder
       let botMsgEl = null;
       let botText = "";
       let sourcesList = [];
       let hasReceivedFirstToken = false;
+      let completedMessageId = null;
 
       function renderBotContent() {
         if (!botMsgEl) {
@@ -556,6 +850,9 @@
           html += `<div class="ai-msg-sources">📚 Nguồn tham khảo: ${safeSources}</div>`;
         }
         botMsgEl.innerHTML = html;
+        if (completedMessageId) {
+          attachFeedbackBar(botMsgEl, completedMessageId, null);
+        }
         msgs.scrollTop = msgs.scrollHeight;
       }
 
@@ -563,6 +860,9 @@
         const reqHeaders = {
           "Content-Type": "application/json",
         };
+        if (identityToken) {
+          reqHeaders["X-Syragent-Identity"] = identityToken;
+        }
         try {
           const jwtToken = localStorage.getItem("ai_agent_jwt_token");
           if (jwtToken) {
@@ -579,7 +879,7 @@
         });
 
         if (!res.ok) {
-          typing.style.display = "none";
+          hideTyping();
           const errorData = await res.json().catch(() => ({}));
           const errDetail = errorData.detail || "Không thể kết nối đến máy chủ.";
           appendMessage(`⚠️ Lỗi: ${errDetail}`, false);
@@ -588,7 +888,7 @@
 
         // Check for streaming body support
         if (!res.body || !res.body.getReader) {
-          typing.style.display = "none";
+          hideTyping();
           const text = await res.text();
           appendMessage(text, false);
           return;
@@ -617,22 +917,24 @@
               if (event.type === "sources") {
                 sourcesList = event.sources || [];
               } else if (event.type === "status") {
-                typing.style.display = "flex";
-                msgs.scrollTop = msgs.scrollHeight;
+                showTyping(event.message || "Đang phân tích & tra cứu công cụ...");
               } else if (event.type === "token") {
                 if (!hasReceivedFirstToken) {
                   hasReceivedFirstToken = true;
-                  typing.style.display = "none";
+                  hideTyping();
                 }
                 botText += event.token;
                 renderBotContent();
               } else if (event.type === "done") {
-                typing.style.display = "none";
+                hideTyping();
+                if (event.message_id) {
+                  completedMessageId = event.message_id;
+                }
                 if (botText.trim()) {
                   renderBotContent();
                 }
               } else if (event.type === "error") {
-                typing.style.display = "none";
+                hideTyping();
                 botText += `\n⚠️ [Lỗi]: ${event.error || "Không nhận được phản hồi từ AI."}`;
                 renderBotContent();
               }
@@ -642,12 +944,12 @@
           }
         }
 
-        typing.style.display = "none";
+        hideTyping();
         if (!botText && !hasReceivedFirstToken) {
           appendMessage("Xin lỗi, hiện tại không nhận được phản hồi từ AI.", false);
         }
       } catch (err) {
-        typing.style.display = "none";
+        hideTyping();
         if (botMsgEl && !botText) {
           botMsgEl.remove();
         }

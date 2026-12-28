@@ -1055,6 +1055,39 @@ def build_rag_prompt(
     return f"{sys_inst}\n\n{convo}"
 
 
+def summarize_earlier_turns(
+    earlier_messages: list[dict[str, Any]] | None,
+    max_chars: int = 600,
+) -> str:
+    """
+    Build a deterministic, zero-latency summary of older conversation turns
+    (beyond the active sliding window) so the Agent remembers earlier customer
+    details (order codes, names, plans, topics) without blowing context budget.
+    """
+    if not earlier_messages:
+        return ""
+
+    highlights: list[str] = []
+    used = 0
+    for msg in earlier_messages:
+        role = msg.get("role")
+        content = re.sub(r"\s+", " ", (msg.get("content") or "").strip())
+        if not content:
+            continue
+        prefix = "Khách" if role == "user" else "AI"
+        cap = 140 if role == "user" else 100
+        snippet = content if len(content) <= cap else content[: cap - 1].rstrip() + "…"
+        line = f"- {prefix}: {snippet}"
+        if used + len(line) + 1 > max_chars:
+            break
+        highlights.append(line)
+        used += len(line) + 1
+
+    if not highlights:
+        return ""
+    return "[TÓM TẮT CÁC LƯỢT HỘI THOẠI TRƯỚC]:\n" + "\n".join(highlights)
+
+
 # ---------------------------------------------------------------------------
 # 4. Full RAG & Multi-Model ReAct Execution Pipelines
 # ---------------------------------------------------------------------------
@@ -1069,6 +1102,8 @@ async def answer_rag_query(
     service_id: uuid.UUID | None = None,
     operation_type: str = UsageOperationType.CHAT_SYNC.value,
     runtime_context: str | None = None,
+    verified_user: Any = None,
+    identity_secret: str | None = None,
 ) -> tuple[str, list[str], dict[str, Any]]:
     """
     Execute full Resilient RAG / Multi-Model ReAct pipeline on Syragent Managed AI.
@@ -1167,6 +1202,8 @@ async def answer_rag_query(
                         trace=trace,
                         messages=messages,
                         temperature=agent_temp,
+                        verified_user=verified_user,
+                        identity_secret=identity_secret,
                     )
                 else:
                     try:
@@ -1180,6 +1217,8 @@ async def answer_rag_query(
                             messages=messages,
                             temperature=agent_temp,
                             timeout_seconds=12.0 if openrouter_key else 45.0,
+                            verified_user=verified_user,
+                            identity_secret=identity_secret,
                         )
                     except _GEMINI_FALLBACK_EXCEPTIONS as gem_exc:
                         if not openrouter_key:
@@ -1198,6 +1237,8 @@ async def answer_rag_query(
                             trace=trace,
                             messages=messages,
                             temperature=agent_temp,
+                            verified_user=verified_user,
+                            identity_secret=identity_secret,
                         )
             elif provider in PROVIDER_BASE_URLS:
                 # Native OpenAI-compatible ReAct using the EXACT selected model (DeepSeek, GPT-4o, OpenRouter, Groq)
@@ -1211,6 +1252,8 @@ async def answer_rag_query(
                     trace=trace,
                     messages=messages,
                     temperature=agent_temp,
+                    verified_user=verified_user,
+                    identity_secret=identity_secret,
                 )
             elif provider == "anthropic" and openrouter_key:
                 actual_provider = "openrouter"
@@ -1226,6 +1269,8 @@ async def answer_rag_query(
                     trace=trace,
                     messages=messages,
                     temperature=agent_temp,
+                    verified_user=verified_user,
+                    identity_secret=identity_secret,
                 )
             else:
                 # Fallback to Gemini ReAct only if direct Anthropic key has no OpenRouter key
@@ -1241,6 +1286,8 @@ async def answer_rag_query(
                     trace=trace,
                     messages=messages,
                     temperature=agent_temp,
+                    verified_user=verified_user,
+                    identity_secret=identity_secret,
                 )
         except Exception:
             if company_id is not None:
@@ -1445,6 +1492,8 @@ async def stream_rag_query(
     service_id: uuid.UUID | None = None,
     operation_type: str = UsageOperationType.CHAT_STREAM.value,
     runtime_context: str | None = None,
+    verified_user: Any = None,
+    identity_secret: str | None = None,
 ) -> AsyncIterator[str]:
     """
     Execute RAG / ReAct pipeline with real-time SSE streaming via Syragent Managed AI.
@@ -1480,13 +1529,17 @@ async def stream_rag_query(
                 "guardrail_category": guard.category,
                 "output_guard_triggered": False,
             })
+            saved_msg_id = None
             if on_complete and callable(on_complete):
                 try:
-                    await on_complete(SAFE_REFUSAL_INPUT, [], trace_dict)
+                    saved_msg_id = await on_complete(SAFE_REFUSAL_INPUT, [], trace_dict)
                 except Exception as save_err:
                     print(f"[CHAT_SAVE_ERROR] Failed to save conversation message: {save_err}")
 
-            yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+            done_ev: dict[str, Any] = {"type": "done"}
+            if saved_msg_id:
+                done_ev["message_id"] = str(saved_msg_id)
+            yield f"data: {json.dumps(done_ev, ensure_ascii=False)}\n\n"
             return
 
         # 1. Smart RAG Gate + Contextualized Retrieval (never include runtime_context)
@@ -1532,6 +1585,8 @@ async def stream_rag_query(
                 service_id=service_id,
                 operation_type=operation_type,
                 runtime_context=runtime_context,
+                verified_user=verified_user,
+                identity_secret=identity_secret,
             )
 
             words = answer.split(" ")
@@ -1539,13 +1594,17 @@ async def stream_rag_query(
                 token = word if i == len(words) - 1 else word + " "
                 yield f"data: {json.dumps({'type': 'token', 'token': token}, ensure_ascii=False)}\n\n"
 
+            saved_msg_id = None
             if on_complete and callable(on_complete):
                 try:
-                    await on_complete(answer, sources, trace_dict)
+                    saved_msg_id = await on_complete(answer, sources, trace_dict)
                 except Exception as save_err:
                     print(f"[CHAT_SAVE_ERROR] Failed to save conversation message: {save_err}")
 
-            yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+            done_ev: dict[str, Any] = {"type": "done"}
+            if saved_msg_id:
+                done_ev["message_id"] = str(saved_msg_id)
+            yield f"data: {json.dumps(done_ev, ensure_ascii=False)}\n\n"
             return
 
         # 4. Standard Streaming (no tools) with Static Prompt Caching & Live Output Guard
@@ -1791,13 +1850,17 @@ async def stream_rag_query(
                 status="success",
             )
 
+        saved_msg_id = None
         if on_complete and callable(on_complete):
             try:
-                await on_complete(completed_answer, sources, trace_dict)
+                saved_msg_id = await on_complete(completed_answer, sources, trace_dict)
             except Exception as save_err:
                 print(f"[CHAT_SAVE_ERROR] Failed to save conversation message: {save_err}")
 
-        yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+        done_ev: dict[str, Any] = {"type": "done"}
+        if saved_msg_id:
+            done_ev["message_id"] = str(saved_msg_id)
+        yield f"data: {json.dumps(done_ev, ensure_ascii=False)}\n\n"
 
     except Exception as exc:
         if company_id is not None and not usage_already_logged:
