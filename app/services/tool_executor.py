@@ -13,7 +13,7 @@ Enforces:
 import json
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 import httpx
 
 from app.core.security import decrypt_headers
@@ -186,6 +186,11 @@ async def execute_tool(
 
     # Server-side substitution of {{$user_id}}, {{$user_email}}, {{$user_role}} BEFORE LLM argument interpolation
     if verified_user is not None:
+        # Anti-IDOR: drop any LLM-supplied argument whose name collides with an identity-bound
+        # query parameter (e.g. ?customer_id={{$user_id}}), otherwise GET would send it twice.
+        for q_key, q_val in parse_qsl(urlsplit(endpoint_url).query, keep_blank_values=True):
+            if _contains_identity_placeholder(q_val):
+                args.pop(q_key, None)
         endpoint_url = _replace_identity_placeholders(endpoint_url, verified_user, url_encode=True)
         args = _replace_identity_placeholders(args, verified_user, url_encode=False)
 
@@ -213,16 +218,25 @@ async def execute_tool(
     if uses_json_body:
         headers.setdefault("Content-Type", "application/json")
 
+    # Merge existing URL query params with GET/DELETE args so httpx doesn't overwrite
+    # identity-bound query params (e.g. ?customer_id={{$user_id}}) when LLM also passes params.
+    query_params: list[tuple[str, Any]] | None = None
+    if not uses_json_body and args:
+        parsed_url = urlsplit(endpoint_url)
+        existing_q = parse_qsl(parsed_url.query, keep_blank_values=True)
+        query_params = existing_q + [(k, v) for k, v in args.items()]
+        endpoint_url = urlunsplit((parsed_url.scheme, parsed_url.netloc, parsed_url.path, "", parsed_url.fragment))
+
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             if method_str == "GET":
-                response = await client.get(endpoint_url, params=args, headers=headers)
+                response = await client.get(endpoint_url, params=query_params, headers=headers)
             elif method_str == "POST":
                 response = await client.post(endpoint_url, content=body_bytes, headers=headers)
             elif method_str == "PUT":
                 response = await client.put(endpoint_url, content=body_bytes, headers=headers)
             elif method_str == "DELETE":
-                response = await client.delete(endpoint_url, params=args, headers=headers)
+                response = await client.delete(endpoint_url, params=query_params, headers=headers)
             else:
                 response = await client.request(method_str, endpoint_url, content=body_bytes, headers=headers)
 

@@ -1,4 +1,4 @@
-﻿"""Enterprise onboarding helpers: expired-token code, token inspector, runtime LLM health."""
+"""Enterprise onboarding helpers: expired-token code, token inspector, runtime LLM health."""
 import time
 
 from jose import jwt
@@ -54,8 +54,46 @@ def test_health():
     print("[PASS] llm runtime health")
 
 
+def test_gateway_drops_llm_identity_override():
+    """Regression: LLM arg colliding with ?customer_id={{$user_id}} must not be sent twice."""
+    import asyncio
+
+    import httpx
+
+    from app.models.agent_tool import AgentTool, HttpMethod
+    from app.services import tool_executor
+    from app.services.identity_service import VerifiedEndUser
+
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        return httpx.Response(200, json={"ok": True})
+
+    real_client = httpx.AsyncClient
+    tool_executor.httpx.AsyncClient = lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    try:
+        tool = AgentTool(
+            name="t", description="d", http_method=HttpMethod.GET,
+            endpoint_url="https://api.shop.example/orders?customer_id={{$user_id}}",
+            parameters_schema={"type": "object", "properties": {}}, encrypted_headers=None, is_active=True,
+        )
+        user = VerifiedEndUser(user_id="KH-8899")
+        res = asyncio.run(tool_executor.execute_tool(
+            tool, {"customer_id": "KH-0001", "status": "open"}, verified_user=user, identity_secret=SECRET
+        ))
+    finally:
+        tool_executor.httpx.AsyncClient = real_client
+
+    assert res["success"], res
+    assert "KH-0001" not in captured["url"] and captured["url"].count("customer_id=") == 1, captured
+    assert "customer_id=KH-8899" in captured["url"] and "status=open" in captured["url"], captured
+    print("[PASS] gateway drops LLM override of identity-bound query param")
+
+
 if __name__ == "__main__":
     test_expired_code()
     test_inspector()
+    test_gateway_drops_llm_identity_override()
     test_health()
     print("[ALL ENTERPRISE ONBOARDING TESTS PASS]")
