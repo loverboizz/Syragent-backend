@@ -307,8 +307,27 @@ async def test_agent_tool(
             detail="Công cụ không tồn tại.",
         )
 
-    # Execute tool via Action Gateway
-    result = await execute_tool(tool, payload.test_parameters)
+    # Execute tool via Action Gateway (optionally as a simulated end-user; nothing is persisted)
+    test_user = None
+    identity_secret = None
+    if payload.test_user is not None:
+        from app.services.identity_service import VerifiedEndUser, decrypt_identity_secret
+
+        test_user = VerifiedEndUser(
+            user_id=payload.test_user.user_id.strip(),
+            email=payload.test_user.email,
+            name=payload.test_user.name,
+            role=payload.test_user.role,
+        )
+        svc = await db.get(Service, service_id)
+        identity_secret = decrypt_identity_secret(getattr(svc, "encrypted_identity_secret", None))
+
+    result = await execute_tool(
+        tool,
+        payload.test_parameters,
+        verified_user=test_user,
+        identity_secret=identity_secret,
+    )
 
     return AgentToolTestResponse(
         success=result["success"],

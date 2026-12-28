@@ -66,6 +66,21 @@ def _mark_gemini_direct_unhealthy(exc: Exception) -> None:
     _gemini_direct_skip_until = time.monotonic() + ttl
     print(f"[GEMINI_FALLBACK] Routing Gemini to OpenRouter for {int(ttl)}s ({type(exc).__name__})")
 
+def get_llm_runtime_health() -> dict:
+    """In-memory runtime routing state for the admin health badge (no LLM call)."""
+    from app.services import embedding as _emb
+
+    now = time.monotonic()
+    gem_wait = max(0, int(_gemini_direct_skip_until - now))
+    emb_wait = max(0, int(getattr(_emb, "_google_geo_blocked_until", 0.0) - now))
+    return {
+        "gemini_direct_healthy": gem_wait == 0,
+        "gemini_direct_retry_in_seconds": gem_wait,
+        "embedding_google_healthy": emb_wait == 0,
+        "embedding_retry_in_seconds": emb_wait,
+    }
+
+
 PROVIDER_BASE_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1/chat/completions",
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",

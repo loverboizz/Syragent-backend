@@ -40,6 +40,8 @@ from app.schemas.service import (
     ServiceCreate,
     ServiceDetailResponse,
     ServiceIdentityConfigResponse,
+    ServiceIdentityVerifyRequest,
+    ServiceIdentityVerifyResponse,
     ServiceResponse,
     ServiceUpdate,
     ServiceWidgetConfigUpdate,
@@ -48,6 +50,7 @@ from app.services.identity_service import (
     decrypt_identity_secret,
     encrypt_identity_secret,
     generate_identity_secret,
+    inspect_enterprise_identity_token,
 )
 
 router = APIRouter(prefix="/services", tags=["Services"])
@@ -291,6 +294,37 @@ async def get_service_identity_config(
         identity_secret=plain_secret,
         require_verified_identity=bool(service.require_verified_identity),
     )
+
+
+@router.post(
+    "/{service_id}/identity-config/verify-token",
+    response_model=ServiceIdentityVerifyResponse,
+    summary="Diagnose a pasted enterprise identity JWT (stateless, token is never stored)",
+)
+async def verify_service_identity_token(
+    service_id: uuid.UUID,
+    payload: ServiceIdentityVerifyRequest,
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_UPDATE))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    service = await verify_service_access(service_id, current_user, db)
+    plain_secret = decrypt_identity_secret(service.encrypted_identity_secret)
+    return ServiceIdentityVerifyResponse(**inspect_enterprise_identity_token(payload.token, plain_secret))
+
+
+@router.get(
+    "/{service_id}/llm-health",
+    summary="Runtime LLM routing health (Google direct vs OpenRouter fallback)",
+)
+async def get_service_llm_health(
+    service_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_UPDATE))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    from app.services.rag_service import get_llm_runtime_health
+
+    await verify_service_access(service_id, current_user, db)
+    return get_llm_runtime_health()
 
 
 @router.post(

@@ -872,16 +872,51 @@
           // Ignore localStorage access errors in restricted iframes
         }
 
-        const res = await fetch(`${apiBase}/api/v1/chat/${serviceCode}/stream`, {
-          method: "POST",
-          headers: reqHeaders,
-          body: JSON.stringify({ question: question, visitor_id: visitorId }),
-        });
+        const doFetch = () => {
+          const h = Object.assign({}, reqHeaders);
+          if (identityToken) h["X-Syragent-Identity"] = identityToken;
+          else delete h["X-Syragent-Identity"];
+          return fetch(`${apiBase}/api/v1/chat/${serviceCode}/stream`, {
+            method: "POST",
+            headers: h,
+            body: JSON.stringify({ question: question, visitor_id: visitorId }),
+          });
+        };
+        let res = await doFetch();
+
+        // Token expired/invalid: ask the host app for a fresh token once, then retry.
+        if (res.status === 401 && identityToken) {
+          const errBody = await res.clone().json().catch(() => ({}));
+          const code = errBody && errBody.detail && errBody.detail.code;
+          if (code === "identity_expired" || code === "identity_invalid") {
+            let refreshed = "";
+            if (typeof window.SyragentWidget.onTokenExpired === "function") {
+              try {
+                const t = await window.SyragentWidget.onTokenExpired();
+                refreshed = String((t && (t.identity_token || t.token)) || t || "").trim();
+              } catch (_e) {
+                refreshed = "";
+              }
+            }
+            if (refreshed) {
+              identityToken = refreshed;
+              try { sessionStorage.setItem(IDENTITY_KEY, refreshed); } catch (_e) { /* ignore */ }
+              res = await doFetch();
+            }
+          }
+        }
 
         if (!res.ok) {
           hideTyping();
           const errorData = await res.json().catch(() => ({}));
-          const errDetail = errorData.detail || "Không thể kết nối đến máy chủ.";
+          let errDetail = errorData.detail || "Không thể kết nối đến máy chủ.";
+          if (errDetail && typeof errDetail === "object") {
+            if (errDetail.code === "identity_expired" || errDetail.code === "identity_invalid") {
+              errDetail = "Phiên đăng nhập đã hết hạn. Vui lòng tải lại trang để tiếp tục.";
+            } else {
+              errDetail = errDetail.message || "Yêu cầu bị từ chối.";
+            }
+          }
           appendMessage(`⚠️ Lỗi: ${errDetail}`, false);
           return;
         }

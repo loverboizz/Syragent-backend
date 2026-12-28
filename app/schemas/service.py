@@ -1,4 +1,4 @@
-"""
+﻿"""
 Pydantic Schemas for Service entity.
 
 Handles validation of service_url using Pydantic's built-in
@@ -47,7 +47,7 @@ class ServiceCreate(BaseModel):
 
 
 class ServiceUpdate(BaseModel):
-    """Partial update schema — all fields optional."""
+    """Partial update schema â€” all fields optional."""
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
     code: str | None = Field(
@@ -109,3 +109,15 @@ class ServiceDetailResponse(ServiceResponse):
 
     agent: AgentResponse | None = None
 
+class ServiceIdentityVerifyRequest(BaseModel):
+    """Admin pastes a real identity JWT to diagnose integration problems (stateless)."""
+
+    token: str = Field(..., max_length=4096)
+
+
+class ServiceIdentityVerifyResponse(BaseModel):
+    valid: bool
+    code: str
+    message: str
+    claims: dict | None = None
+    expires_in_seconds: int | None = None

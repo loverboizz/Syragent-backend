@@ -254,13 +254,16 @@ def _resolve_enterprise_identity(
         except IdentityVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=str(exc),
+                detail={"code": exc.code, "message": str(exc)},
             ) from exc
 
     if getattr(service, "require_verified_identity", False):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Dịch vụ này yêu cầu xác thực danh tính người dùng (X-Syragent-Identity) trước khi trò chuyện.",
+            detail={
+                "code": "identity_required",
+                "message": "Dịch vụ này yêu cầu xác thực danh tính người dùng (X-Syragent-Identity) trước khi trò chuyện.",
+            },
         )
 
     return None, plain_secret

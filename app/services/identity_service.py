@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from jose import JWTError, jwt
+from jose.exceptions import ExpiredSignatureError
 
 from app.core.security import decrypt_api_key, encrypt_api_key
 
@@ -30,6 +31,14 @@ MAX_METADATA_VAL_LEN = 80
 
 class IdentityVerificationError(ValueError):
     """Raised when an enterprise identity JWT is malformed, invalid, or expired."""
+
+    code = "identity_invalid"
+
+
+class IdentityTokenExpiredError(IdentityVerificationError):
+    """Raised when the JWT signature is valid but its `exp` claim has passed."""
+
+    code = "identity_expired"
 
 
 @dataclass(frozen=True)
@@ -128,8 +137,10 @@ def verify_enterprise_identity_token(token: str, secret: str) -> VerifiedEndUser
                 "verify_aud": False,
             },
         )
+    except ExpiredSignatureError as exc:
+        raise IdentityTokenExpiredError("Identity token đã hết hạn (exp). Hãy cấp token mới.") from exc
     except JWTError as exc:
-        raise IdentityVerificationError(f"Identity token không hợp lệ hoặc đã hết hạn: {exc}") from exc
+        raise IdentityVerificationError(f"Identity token không hợp lệ: {exc}") from exc
 
     user_id = _clean_claim(claims.get("sub"), max_len=90)
     if not user_id:
@@ -246,3 +257,65 @@ def format_verified_user_runtime_context(user: VerifiedEndUser) -> str:
         + "; ".join(parts)
         + ". Hãy xưng hô phù hợp và chỉ sử dụng dữ liệu trả về từ công cụ cho người dùng này.]"
     )
+
+
+def inspect_enterprise_identity_token(token: str, secret: str | None) -> dict[str, Any]:
+    """
+    Stateless diagnostics for the admin "Verify token" tool. Never stores or logs the token.
+    Returns {valid, code, message, claims, expires_in_seconds}.
+    """
+    import time as _time
+
+    result: dict[str, Any] = {
+        "valid": False,
+        "code": "identity_invalid",
+        "message": "",
+        "claims": None,
+        "expires_in_seconds": None,
+    }
+    raw = (token or "").strip()
+    if not raw:
+        result["message"] = "Vui lòng dán identity token cần kiểm tra."
+        return result
+    if raw.count(".") != 2:
+        result["message"] = "Chuỗi không đúng định dạng JWT (cần 3 phần ngăn cách bởi dấu chấm)."
+        return result
+    if not secret:
+        result["message"] = "Dịch vụ chưa có Identity Secret."
+        return result
+
+    try:
+        user = verify_enterprise_identity_token(raw, secret)
+    except IdentityTokenExpiredError as exc:
+        result.update(code=exc.code, message=str(exc))
+        try:
+            exp = jwt.get_unverified_claims(raw).get("exp")
+            if isinstance(exp, (int, float)):
+                result["expires_in_seconds"] = int(exp - _time.time())
+        except JWTError:
+            pass
+        return result
+    except IdentityVerificationError as exc:
+        msg = str(exc)
+        low = msg.lower()
+        if "signature" in low:
+            msg = "Sai chữ ký: token không được ký bằng Identity Secret của dịch vụ này (kiểm tra biến môi trường hoặc đã rotate secret?)."
+        elif "exp" in low or "sub" in low:
+            msg = f"Thiếu claim bắt buộc ('sub' và 'exp'): {exc}"
+        result.update(code=exc.code, message=msg)
+        return result
+
+    exp = jwt.get_unverified_claims(raw).get("exp")
+    result.update(
+        valid=True,
+        code="ok",
+        message="Token hợp lệ.",
+        claims={
+            "sub": user.user_id,
+            "name": user.name,
+            "email": user.email,
+            "role": user.role,
+        },
+        expires_in_seconds=int(exp - _time.time()) if isinstance(exp, (int, float)) else None,
+    )
+    return result
