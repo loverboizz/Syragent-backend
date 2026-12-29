@@ -1119,6 +1119,9 @@ async def answer_rag_query(
     runtime_context: str | None = None,
     verified_user: Any = None,
     identity_secret: str | None = None,
+    service_code: str | None = None,
+    preloaded_chunks: list[KnowledgeChunk] | None = None,
+    preloaded_tools: list[AgentTool] | None = None,
 ) -> tuple[str, list[str], dict[str, Any]]:
     """
     Execute full Resilient RAG / Multi-Model ReAct pipeline on Syragent Managed AI.
@@ -1149,7 +1152,9 @@ async def answer_rag_query(
 
     # 1. Smart RAG Gate + Contextualized Retrieval (never include runtime_context)
     rag_skipped = should_skip_rag(query)
-    if rag_skipped:
+    if preloaded_chunks is not None:
+        chunks = preloaded_chunks
+    elif rag_skipped:
         chunks = []
     else:
         rag_search_query = contextualize_query(query, chat_history)
@@ -1166,11 +1171,14 @@ async def answer_rag_query(
             sources.append(c.source)
 
     # 2. Retrieve active tools for this agent
-    tool_stmt = select(AgentTool).where(
-        AgentTool.agent_id == agent.id,
-        AgentTool.is_active.is_(True),
-    )
-    tools = list((await db.execute(tool_stmt)).scalars().all())
+    if preloaded_tools is not None:
+        tools = preloaded_tools
+    else:
+        tool_stmt = select(AgentTool).where(
+            AgentTool.agent_id == agent.id,
+            AgentTool.is_active.is_(True),
+        )
+        tools = list((await db.execute(tool_stmt)).scalars().all())
 
     # 3. Build cleanly separated Static System Instruction & Multi-turn Messages
     custom_prompt = getattr(agent, "system_prompt", None)
@@ -1219,6 +1227,8 @@ async def answer_rag_query(
                         temperature=agent_temp,
                         verified_user=verified_user,
                         identity_secret=identity_secret,
+                        service_code=service_code,
+                        company_id=company_id,
                     )
                 else:
                     try:
@@ -1269,6 +1279,8 @@ async def answer_rag_query(
                     temperature=agent_temp,
                     verified_user=verified_user,
                     identity_secret=identity_secret,
+                    service_code=service_code,
+                    company_id=company_id,
                 )
             elif provider == "anthropic" and openrouter_key:
                 actual_provider = "openrouter"
@@ -1286,6 +1298,8 @@ async def answer_rag_query(
                     temperature=agent_temp,
                     verified_user=verified_user,
                     identity_secret=identity_secret,
+                    service_code=service_code,
+                    company_id=company_id,
                 )
             else:
                 # Fallback to Gemini ReAct only if direct Anthropic key has no OpenRouter key
@@ -1303,6 +1317,8 @@ async def answer_rag_query(
                     temperature=agent_temp,
                     verified_user=verified_user,
                     identity_secret=identity_secret,
+                    service_code=service_code,
+                    company_id=company_id,
                 )
         except Exception:
             if company_id is not None:
@@ -1496,7 +1512,7 @@ def _has_trailing_secret_match(text: str) -> bool:
 
 
 async def stream_rag_query(
-    db: AsyncSession,
+    db: AsyncSession | None,
     agent: Agent,
     service_name: str,
     query: str,
@@ -1509,6 +1525,7 @@ async def stream_rag_query(
     runtime_context: str | None = None,
     verified_user: Any = None,
     identity_secret: str | None = None,
+    service_code: str | None = None,
 ) -> AsyncIterator[str]:
     """
     Execute RAG / ReAct pipeline with real-time SSE streaming via Syragent Managed AI.
@@ -1557,18 +1574,35 @@ async def stream_rag_query(
             yield f"data: {json.dumps(done_ev, ensure_ascii=False)}\n\n"
             return
 
-        # 1. Smart RAG Gate + Contextualized Retrieval (never include runtime_context)
+        # 1. Smart RAG Gate + Contextualized Retrieval + Active Tools
+        #    When invoked inside FastAPI StreamingResponse (db=None), open a short-lived
+        #    session and close it BEFORE streaming upstream LLM tokens so we never touch
+        #    a closed request-scoped AsyncSession or hold DB connections during streaming.
         rag_skipped = should_skip_rag(query)
-        if rag_skipped:
-            chunks = []
-        else:
-            rag_search_query = contextualize_query(query, chat_history)
-            chunks = await search_relevant_chunks(
-                db=db,
-                agent_id=agent.id,
-                query_text=rag_search_query,
-                top_k=top_k,
+
+        async def _load_rag_and_tools(active_db: AsyncSession) -> tuple[list[KnowledgeChunk], list[AgentTool]]:
+            loaded_chunks: list[KnowledgeChunk] = []
+            if not rag_skipped:
+                rag_search_query = contextualize_query(query, chat_history)
+                loaded_chunks = await search_relevant_chunks(
+                    db=active_db,
+                    agent_id=agent.id,
+                    query_text=rag_search_query,
+                    top_k=top_k,
+                )
+            t_stmt = select(AgentTool).where(
+                AgentTool.agent_id == agent.id,
+                AgentTool.is_active.is_(True),
             )
+            loaded_tools = list((await active_db.execute(t_stmt)).scalars().all())
+            return loaded_chunks, loaded_tools
+
+        if db is not None:
+            chunks, tools = await _load_rag_and_tools(db)
+        else:
+            from app.core.database import async_session_factory
+            async with async_session_factory() as stream_db:
+                chunks, tools = await _load_rag_and_tools(stream_db)
 
         sources: list[str] = []
         for c in chunks:
@@ -1578,19 +1612,12 @@ async def stream_rag_query(
         # 2. Yield sources early
         yield f"data: {json.dumps({'type': 'sources', 'sources': sources}, ensure_ascii=False)}\n\n"
 
-        # 3. Retrieve active tools
-        tool_stmt = select(AgentTool).where(
-            AgentTool.agent_id == agent.id,
-            AgentTool.is_active.is_(True),
-        )
-        tools = list((await db.execute(tool_stmt)).scalars().all())
-
-        # If tools exist, notify client of tool reasoning phase and run Multi-Model ReAct
+        # 3. If tools exist, notify client of tool reasoning phase and run Multi-Model ReAct
         if tools:
             yield f"data: {json.dumps({'type': 'status', 'message': 'Đang phân tích & tra cứu công cụ...'}, ensure_ascii=False)}\n\n"
             usage_already_logged = True
             answer, sources, trace_dict = await answer_rag_query(
-                db=db,
+                db=db,  # unused because preloaded_chunks & preloaded_tools are supplied
                 agent=agent,
                 service_name=service_name,
                 query=query,
@@ -1602,6 +1629,9 @@ async def stream_rag_query(
                 runtime_context=runtime_context,
                 verified_user=verified_user,
                 identity_secret=identity_secret,
+                service_code=service_code,
+                preloaded_chunks=chunks,
+                preloaded_tools=tools,
             )
 
             words = answer.split(" ")

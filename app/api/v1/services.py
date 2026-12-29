@@ -91,7 +91,7 @@ async def create_service(
         code=payload.code,
         service_url=str(payload.service_url),
         is_active=payload.is_active,
-        widget_config=payload.widget_config or {},
+        widget_config=payload.widget_config.model_dump(exclude_none=True) if payload.widget_config else {},
         encrypted_identity_secret=encrypt_identity_secret(generate_identity_secret()),
         require_verified_identity=False,
     )
@@ -256,7 +256,7 @@ async def update_service(
     if payload.is_active is not None:
         service.is_active = payload.is_active
     if payload.widget_config is not None:
-        service.widget_config = payload.widget_config
+        service.widget_config = payload.widget_config.model_dump(exclude_none=True)
     if payload.require_verified_identity is not None:
         service.require_verified_identity = payload.require_verified_identity
 
@@ -493,7 +493,7 @@ async def update_service_widget_config(
     without granting access to modify service_url whitelist, slug, or active status.
     """
     service = await verify_service_access(service_id, current_user, db)
-    service.widget_config = payload.widget_config
+    service.widget_config = payload.widget_config.model_dump(exclude_none=True)
     await db.flush()
     await db.refresh(service)
     return service

@@ -122,7 +122,7 @@ class Service(Base):
         "ConversationSession",
         back_populates="service",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="select",
     )
     user_scopes: Mapped[list["UserServiceScope"]] = relationship(
         "UserServiceScope",

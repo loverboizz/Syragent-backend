@@ -50,13 +50,13 @@ class Company(Base):
         "User",
         back_populates="company",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="select",
     )
     services: Mapped[list["Service"]] = relationship(
         "Service",
         back_populates="company",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="select",
     )
 
     def __repr__(self) -> str:

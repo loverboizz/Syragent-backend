@@ -191,6 +191,8 @@ async def _run_single_tool(
     *,
     verified_user: Any = None,
     identity_secret: str | None = None,
+    service_code: str | None = None,
+    company_id: Any = None,
 ) -> Any:
     """Validate arguments and execute a single tool through the Action Gateway."""
     tool = tool_map.get(tool_name)
@@ -209,6 +211,8 @@ async def _run_single_tool(
         timeout=6.0,
         verified_user=verified_user,
         identity_secret=identity_secret,
+        service_code=service_code,
+        company_id=company_id,
     )
     trace.add_tool_call(
         tool_name=tool.name,
@@ -238,6 +242,8 @@ async def run_react_agent_gemini(
     timeout_seconds: float = 45.0,
     verified_user: Any = None,
     identity_secret: str | None = None,
+    service_code: str | None = None,
+    company_id: Any = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Executes ReAct reasoning loop with Google Gemini API using native systemInstruction:
@@ -378,6 +384,8 @@ async def run_react_agent_gemini(
                         trace,
                         verified_user=verified_user,
                         identity_secret=identity_secret,
+                        service_code=service_code,
+                        company_id=company_id,
                     )
                     fn_response_payload: dict[str, Any] = {
                         "name": tool_name,
@@ -435,6 +443,8 @@ async def run_react_agent_openai(
     timeout_seconds: float = 45.0,
     verified_user: Any = None,
     identity_secret: str | None = None,
+    service_code: str | None = None,
+    company_id: Any = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Executes ReAct reasoning loop on any OpenAI-compatible Chat Completions endpoint
@@ -590,6 +600,8 @@ async def run_react_agent_openai(
                         trace,
                         verified_user=verified_user,
                         identity_secret=identity_secret,
+                        service_code=service_code,
+                        company_id=company_id,
                     )
 
                     chat_messages.append({

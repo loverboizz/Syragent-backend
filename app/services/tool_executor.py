@@ -59,6 +59,8 @@ async def execute_tool(
     *,
     verified_user: VerifiedEndUser | None = None,
     identity_secret: str | None = None,
+    service_code: str | None = None,
+    company_id: Any = None,
 ) -> dict[str, Any]:
     """
     Execute an enterprise API tool with given arguments.
@@ -94,42 +96,63 @@ async def execute_tool(
     if "Accept" not in headers:
         headers["Accept"] = "application/json"
 
-    # 2. Fast-path internal Syragent / Sandbox endpoints (avoids self-HTTP loopback & Render cold-start latency)
+    # 2. Fast-path internal Syragent / Sandbox endpoints (strictly host-validated & tenant-scoped)
     raw_url = tool.endpoint_url or ""
-    if "/api/v1/sandbox/" in raw_url:
+    raw_parts = urlsplit(raw_url)
+    raw_host = (raw_parts.hostname or "").strip().lower().rstrip(".")
+    raw_path = raw_parts.path or ""
+    _ALLOWED_SANDBOX_HOSTS = {"syragent-backend.onrender.com", "localhost", "127.0.0.1"}
+    is_internal_sandbox = raw_host in _ALLOWED_SANDBOX_HOSTS and raw_path.startswith("/api/v1/sandbox/")
+
+    if is_internal_sandbox:
         try:
             from fastapi import HTTPException
             from app.core.database import async_session_factory
             from app.api.v1.sandbox_erp import (
-                syragent_account_lookup,
-                syragent_diagnose_service,
-                syragent_get_embed_code,
+                _syragent_account_lookup_impl,
+                _syragent_diagnose_service_impl,
+                _syragent_get_embed_code_impl,
                 sandbox_lookup_order,
                 sandbox_search_inventory,
                 sandbox_create_ticket,
                 CreateTicketPayload,
             )
 
+            is_platform_support = (service_code or "").strip().lower() == "syragent-agent"
+            scoped_company_id = None if is_platform_support else company_id
+
             res_data = None
-            if "/syragent/account-lookup" in raw_url:
-                kw = str(args.get("keyword", "")).strip()
-                async with async_session_factory() as db:
-                    res_data = await syragent_account_lookup(db=db, keyword=kw)
-            elif "/syragent/diagnose/" in raw_url:
-                sc = str(args.get("service_code", "")).strip()
-                async with async_session_factory() as db:
-                    res_data = await syragent_diagnose_service(service_code=sc, db=db)
-            elif "/syragent/embed-code/" in raw_url:
-                sc = str(args.get("service_code", "")).strip()
-                async with async_session_factory() as db:
-                    res_data = await syragent_get_embed_code(service_code=sc, db=db)
-            elif "/sandbox/orders/" in raw_url:
+            if raw_path.startswith("/api/v1/sandbox/syragent/"):
+                # Cross-tenant DB diagnostic fast-path is ONLY allowed for platform support bot
+                # (`syragent-agent`) or strictly scoped to the calling tenant's `company_id`.
+                if not is_platform_support and scoped_company_id is None:
+                    elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+                    return {
+                        "success": False,
+                        "status_code": 403,
+                        "data": None,
+                        "latency_ms": elapsed,
+                        "error": "Không được phép truy cập công cụ chẩn đoán nội bộ ngoài phạm vi doanh nghiệp.",
+                    }
+                if raw_path == "/api/v1/sandbox/syragent/account-lookup":
+                    kw = str(args.get("keyword", "")).strip()
+                    async with async_session_factory() as db:
+                        res_data = await _syragent_account_lookup_impl(db=db, keyword=kw, company_id=scoped_company_id)
+                elif raw_path.startswith("/api/v1/sandbox/syragent/diagnose/"):
+                    sc = str(args.get("service_code", "")).strip()
+                    async with async_session_factory() as db:
+                        res_data = await _syragent_diagnose_service_impl(db=db, service_code=sc, company_id=scoped_company_id)
+                elif raw_path.startswith("/api/v1/sandbox/syragent/embed-code/"):
+                    sc = str(args.get("service_code", "")).strip()
+                    async with async_session_factory() as db:
+                        res_data = await _syragent_get_embed_code_impl(db=db, service_code=sc, company_id=scoped_company_id)
+            elif raw_path.startswith("/api/v1/sandbox/orders/"):
                 oid = str(args.get("order_id", "")).strip()
                 res_data = await sandbox_lookup_order(order_id=oid)
-            elif "/sandbox/inventory/search" in raw_url:
+            elif raw_path == "/api/v1/sandbox/inventory/search":
                 pname = str(args.get("product_name", "")).strip()
                 res_data = await sandbox_search_inventory(product_name=pname)
-            elif "/sandbox/tickets/create" in raw_url:
+            elif raw_path == "/api/v1/sandbox/tickets/create":
                 res_data = await sandbox_create_ticket(
                     CreateTicketPayload(
                         order_id=str(args.get("order_id", "")),
@@ -157,7 +180,7 @@ async def execute_tool(
                 "error": str(http_exc.detail),
             }
         except Exception:
-            # Fall back to standard HTTP execution below
+            # Fall back to standard HTTP execution below (subject to full SSRF checks)
             pass
 
     # 3. Validate outbound endpoint URL (defense-in-depth Anti-SSRF) & resolve Zero-Trust identity variables
@@ -197,8 +220,30 @@ async def execute_tool(
     for key in list(args.keys()):
         placeholder = f"{{{key}}}"
         if placeholder in endpoint_url:
-            encoded_val = quote(str(args.pop(key)), safe="")
+            val_str = str(args.pop(key))
+            if val_str.strip() in (".", ".."):
+                elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+                return {
+                    "success": False,
+                    "status_code": 400,
+                    "data": None,
+                    "latency_ms": elapsed,
+                    "error": f"Tham số đường dẫn '{key}' không được là '.' hoặc '..' (chống path traversal).",
+                }
+            encoded_val = quote(val_str, safe="")
             endpoint_url = endpoint_url.replace(placeholder, encoded_val)
+
+    # Re-validate final URL after all substitutions (defense-in-depth Anti-SSRF)
+    final_ok, final_err = validate_endpoint_url(endpoint_url)
+    if not final_ok:
+        elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+        return {
+            "success": False,
+            "status_code": 403,
+            "data": None,
+            "latency_ms": elapsed,
+            "error": final_err or "URL sau khi điền tham số không hợp lệ.",
+        }
 
     # 4. Perform HTTP request via httpx (attaching signed end-user identity headers when verified)
     method_str = tool.http_method.value if isinstance(tool.http_method, HttpMethod) else str(tool.http_method)
@@ -228,7 +273,7 @@ async def execute_tool(
         endpoint_url = urlunsplit((parsed_url.scheme, parsed_url.netloc, parsed_url.path, "", parsed_url.fragment))
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             if method_str == "GET":
                 response = await client.get(endpoint_url, params=query_params, headers=headers)
             elif method_str == "POST":

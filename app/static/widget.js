@@ -668,13 +668,26 @@
           if (subEl) subEl.textContent = cfg.subtitle;
         }
 
-        // 5. Avatar
+        // 5. Avatar (safe DOM creation + http/https protocol check to prevent Stored XSS)
         const avatarEl = document.getElementById("ai-widget-avatar");
         if (avatarEl) {
-          if (cfg.avatar_type === "image" && cfg.avatar_value) {
-            avatarEl.innerHTML = `<img src="${cfg.avatar_value}" alt="Avatar"/>`;
-          } else {
-            avatarEl.textContent = cfg.avatar_value || "🤖";
+          let renderedImg = false;
+          if (cfg.avatar_type === "image" && typeof cfg.avatar_value === "string" && cfg.avatar_value.trim()) {
+            try {
+              const parsedAvatar = new URL(cfg.avatar_value.trim(), window.location.href);
+              if (parsedAvatar.protocol === "http:" || parsedAvatar.protocol === "https:") {
+                const img = document.createElement("img");
+                img.src = parsedAvatar.href;
+                img.alt = "Avatar";
+                avatarEl.replaceChildren(img);
+                renderedImg = true;
+              }
+            } catch (_e) {
+              renderedImg = false;
+            }
+          }
+          if (!renderedImg) {
+            avatarEl.textContent = (cfg.avatar_type === "emoji" && cfg.avatar_value) ? String(cfg.avatar_value) : "🤖";
           }
         }
 

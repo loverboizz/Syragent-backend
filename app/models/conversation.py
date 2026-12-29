@@ -109,7 +109,7 @@ class ConversationSession(Base):
         back_populates="session",
         cascade="all, delete-orphan",
         order_by="ChatMessageRecord.created_at.asc()",
-        lazy="selectin",
+        lazy="select",
     )
 
     __table_args__ = (

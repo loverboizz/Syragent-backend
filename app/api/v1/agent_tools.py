@@ -293,7 +293,7 @@ async def test_agent_tool(
     Simulate a live tool call directly from the dashboard to verify connectivity
     and parameters handling against the enterprise API.
     """
-    _, agent = await _get_service_agent(service_id, current_user, db)
+    service, agent = await _get_service_agent(service_id, current_user, db)
 
     stmt = select(AgentTool).where(
         AgentTool.id == tool_id,
@@ -319,14 +319,15 @@ async def test_agent_tool(
             name=payload.test_user.name,
             role=payload.test_user.role,
         )
-        svc = await db.get(Service, service_id)
-        identity_secret = decrypt_identity_secret(getattr(svc, "encrypted_identity_secret", None))
+        identity_secret = decrypt_identity_secret(getattr(service, "encrypted_identity_secret", None))
 
     result = await execute_tool(
         tool,
         payload.test_parameters,
         verified_user=test_user,
         identity_secret=identity_secret,
+        service_code=service.code,
+        company_id=current_user.company_id,
     )
 
     return AgentToolTestResponse(

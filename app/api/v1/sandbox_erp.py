@@ -15,6 +15,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.deps import require_permissions
+from app.core.permissions import PermissionCode
 from app.models.agent import Agent
 from app.models.agent_tool import AgentTool
 from app.models.company import Company
@@ -248,18 +250,12 @@ async def sandbox_create_ticket(payload: CreateTicketPayload):
 # ---------------------------------------------------------------------------
 # 4. Syragent Platform User Support Tools (Real PostgreSQL Queries)
 # ---------------------------------------------------------------------------
-@router.get(
-    "/syragent/account-lookup",
-    summary="[Syragent Support] Tra cứu tài khoản doanh nghiệp & danh sách dịch vụ theo Email/Tên công ty",
-)
-async def syragent_account_lookup(
-    db: Annotated[AsyncSession, Depends(get_db)],
-    keyword: str = Query(..., description="Email người dùng, tên công ty, hoặc mã dịch vụ cần tìm"),
-):
-    """
-    Giúp Syragent Support Agent xác định người dùng đang trò chuyện là ai khi họ
-    chưa đăng nhập hoặc hỏi về dịch vụ của công ty mình.
-    """
+async def _syragent_account_lookup_impl(
+    db: AsyncSession,
+    keyword: str,
+    *,
+    company_id: Any = None,
+) -> dict[str, Any]:
     kw = keyword.strip()
     if not kw:
         raise HTTPException(
@@ -282,10 +278,11 @@ async def syragent_account_lookup(
                 Service.name.ilike(pattern),
             )
         )
-        .distinct()
-        .limit(5)
     )
-    res = await db.execute(stmt)
+    if company_id is not None:
+        stmt = stmt.where(Company.id == company_id)
+
+    res = await db.execute(stmt.distinct().limit(5))
     companies = res.scalars().all()
 
     if not companies:
@@ -330,20 +327,35 @@ async def syragent_account_lookup(
 
 
 @router.get(
-    "/syragent/diagnose/{service_code}",
-    summary="[Syragent Support] Chẩn đoán trạng thái kỹ thuật của Dịch vụ & AI Agent",
+    "/syragent/account-lookup",
+    summary="[Syragent Support] Tra cứu tài khoản doanh nghiệp & danh sách dịch vụ theo Email/Tên công ty",
 )
-async def syragent_diagnose_service(
-    service_code: str,
+async def syragent_account_lookup(
     db: Annotated[AsyncSession, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_READ))],
+    keyword: str = Query(..., description="Email người dùng, tên công ty, hoặc mã dịch vụ cần tìm"),
 ):
     """
-    Truy vấn trực tiếp PostgreSQL của Syragent để kiểm tra sức khỏe cấu hình của một
-    dịch vụ (service_code): trạng thái kích hoạt, tên miền whitelist, mô hình AI,
-    số lượng đoạn tri thức RAG đã nạp, và số lượng công cụ Action Gateway.
+    Tra cứu tài khoản doanh nghiệp trong phạm vi công ty của người dùng hiện tại (tenant-scoped).
     """
+    return await _syragent_account_lookup_impl(
+        db=db,
+        keyword=keyword,
+        company_id=current_user.company_id,
+    )
+
+
+async def _syragent_diagnose_service_impl(
+    db: AsyncSession,
+    service_code: str,
+    *,
+    company_id: Any = None,
+) -> dict[str, Any]:
     clean_code = service_code.strip().lower()
-    svc_res = await db.execute(select(Service).where(func.lower(Service.code) == clean_code))
+    svc_stmt = select(Service).where(func.lower(Service.code) == clean_code)
+    if company_id is not None:
+        svc_stmt = svc_stmt.where(Service.company_id == company_id)
+    svc_res = await db.execute(svc_stmt)
     service = svc_res.scalar_one_or_none()
 
     if not service:
@@ -452,19 +464,35 @@ async def syragent_diagnose_service(
 
 
 @router.get(
-    "/syragent/embed-code/{service_code}",
-    summary="[Syragent Support] Tạo mã nhúng Widget JS & hướng dẫn tích hợp cho Dịch vụ",
+    "/syragent/diagnose/{service_code}",
+    summary="[Syragent Support] Chẩn đoán trạng thái kỹ thuật của Dịch vụ & AI Agent",
 )
-async def syragent_get_embed_code(
+async def syragent_diagnose_service(
     service_code: str,
     db: Annotated[AsyncSession, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_READ))],
 ):
     """
-    Trả về đoạn mã nhúng HTML <script> chuẩn xác theo mã dịch vụ của người dùng
-    kèm lưu ý cấu hình CORS Domain Whitelist.
+    Chẩn đoán sức khỏe cấu hình của dịch vụ thuộc công ty người dùng hiện tại (tenant-scoped).
     """
+    return await _syragent_diagnose_service_impl(
+        db=db,
+        service_code=service_code,
+        company_id=current_user.company_id,
+    )
+
+
+async def _syragent_get_embed_code_impl(
+    db: AsyncSession,
+    service_code: str,
+    *,
+    company_id: Any = None,
+) -> dict[str, Any]:
     clean_code = service_code.strip().lower()
-    svc_res = await db.execute(select(Service).where(func.lower(Service.code) == clean_code))
+    svc_stmt = select(Service).where(func.lower(Service.code) == clean_code)
+    if company_id is not None:
+        svc_stmt = svc_stmt.where(Service.company_id == company_id)
+    svc_res = await db.execute(svc_stmt)
     service = svc_res.scalar_one_or_none()
 
     actual_code = service.code if service else clean_code
@@ -489,6 +517,25 @@ async def syragent_get_embed_code(
     }
 
 
+@router.get(
+    "/syragent/embed-code/{service_code}",
+    summary="[Syragent Support] Tạo mã nhúng Widget JS & hướng dẫn tích hợp cho Dịch vụ",
+)
+async def syragent_get_embed_code(
+    service_code: str,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_READ))],
+):
+    """
+    Trả về đoạn mã nhúng HTML <script> chuẩn xác theo mã dịch vụ thuộc công ty hiện tại.
+    """
+    return await _syragent_get_embed_code_impl(
+        db=db,
+        service_code=service_code,
+        company_id=current_user.company_id,
+    )
+
+
 class SandboxSampleTestRequest(BaseModel):
     tool_name: str = Field(..., description="Tên công cụ mẫu cần chạy thử")
     test_parameters: dict[str, Any] = Field(default_factory=dict, description="Tham số truyền vào để chạy thử")
@@ -500,6 +547,7 @@ class SandboxSampleTestRequest(BaseModel):
 )
 async def sandbox_test_sample_tool(
     payload: SandboxSampleTestRequest,
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.TOOL_TEST))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
@@ -516,7 +564,7 @@ async def sandbox_test_sample_tool(
     try:
         if tool_name == "lookup_syragent_account":
             keyword = str(params.get("keyword", "")).strip() or "syragent"
-            data = await syragent_account_lookup(db=db, keyword=keyword)
+            data = await _syragent_account_lookup_impl(db=db, keyword=keyword, company_id=current_user.company_id)
             elapsed = round((time.perf_counter() - start_time) * 1000, 2)
             if data["found"]:
                 first = data["accounts"][0]
@@ -539,7 +587,7 @@ async def sandbox_test_sample_tool(
 
         elif tool_name == "check_syragent_service":
             service_code = str(params.get("service_code", "")).strip() or "syragent-agent"
-            data = await syragent_diagnose_service(service_code=service_code, db=db)
+            data = await _syragent_diagnose_service_impl(db=db, service_code=service_code, company_id=current_user.company_id)
             elapsed = round((time.perf_counter() - start_time) * 1000, 2)
             warnings_txt = (
                 "\n".join(f"  ⚠️ {w}" for w in data["health_warnings"])
@@ -564,7 +612,7 @@ async def sandbox_test_sample_tool(
 
         elif tool_name == "get_widget_embed_code":
             service_code = str(params.get("service_code", "")).strip() or "syragent-agent"
-            data = await syragent_get_embed_code(service_code=service_code, db=db)
+            data = await _syragent_get_embed_code_impl(db=db, service_code=service_code, company_id=current_user.company_id)
             elapsed = round((time.perf_counter() - start_time) * 1000, 2)
             ai_reply = (
                 f"Dạ đây là mã nhúng Widget Chat cho dịch vụ **`{data['service_code']}`**:\n"

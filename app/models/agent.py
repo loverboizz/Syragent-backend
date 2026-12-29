@@ -100,13 +100,13 @@ class Agent(Base):
         "KnowledgeChunk",
         back_populates="agent",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="select",
     )
     tools: Mapped[list["AgentTool"]] = relationship(
         "AgentTool",
         back_populates="agent",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="select",
     )
 
     def __repr__(self) -> str:

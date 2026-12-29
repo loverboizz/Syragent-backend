@@ -259,6 +259,26 @@ async def _record_widget_seen(db: AsyncSession, service: Service, caller: str | 
             pass
 
 
+_RESERVED_VERIFIED_PREFIX = "ext_user:"
+
+
+def _reject_reserved_anonymous_visitor_id(raw_visitor_id: str | None) -> str:
+    """
+    Block unauthenticated callers from spoofing verified enterprise session keys
+    (`ext_user:{sub}`) to hijack or read another user's private conversation history.
+    """
+    cleaned = (raw_visitor_id or "").strip()
+    if cleaned.lower().startswith(_RESERVED_VERIFIED_PREFIX):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "identity_required",
+                "message": "Không thể truy cập phiên người dùng đã xác thực khi thiếu X-Syragent-Identity hợp lệ.",
+            },
+        )
+    return cleaned
+
+
 def _resolve_enterprise_identity(
     service: Service,
     x_syragent_identity: str | None,
@@ -396,6 +416,7 @@ async def chat_with_service_agent(
             runtime_context=combined_ctx,
             verified_user=verified_user,
             identity_secret=identity_secret,
+            service_code=service.code,
         )
     except Exception as exc:
         if settings.is_development:
@@ -505,19 +526,19 @@ async def chat_stream_with_service_agent(
     if verified_user:
         visitor_id = verified_user.session_visitor_key
     else:
-        visitor_id = (payload.visitor_id or "").strip()
+        visitor_id = _reject_reserved_anonymous_visitor_id(payload.visitor_id)
         if not visitor_id:
             import uuid as _uuid
             visitor_id = f"visitor_{_uuid.uuid4().hex[:12]}"
 
     # Find existing session for this (service_id, visitor_id)
-    session_stmt = (
-        select(ConversationSession)
-        .where(
-            ConversationSession.service_id == service.id,
-            ConversationSession.visitor_id == visitor_id,
-        )
-    )
+    session_filters = [
+        ConversationSession.service_id == service.id,
+        ConversationSession.visitor_id == visitor_id,
+    ]
+    if verified_user is None:
+        session_filters.append(ConversationSession.external_user_id.is_(None))
+    session_stmt = select(ConversationSession).where(*session_filters)
     session_res = await db.execute(session_stmt)
     session = session_res.scalar_one_or_none()
 
@@ -618,7 +639,7 @@ async def chat_stream_with_service_agent(
 
     return StreamingResponse(
         stream_rag_query(
-            db=db,
+            db=None,  # opens its own short-lived session inside generator (request db closes before streaming)
             agent=agent,
             service_name=service.name,
             query=payload.question,
@@ -630,6 +651,7 @@ async def chat_stream_with_service_agent(
             runtime_context=combined_runtime_ctx,
             verified_user=verified_user,
             identity_secret=identity_secret,
+            service_code=service.code,
         ),
         media_type="text/event-stream",
         headers={
@@ -674,18 +696,25 @@ async def get_visitor_chat_history(
         )
 
     verified_user, _ = _resolve_enterprise_identity(service, x_syragent_identity)
-    effective_visitor_id = verified_user.session_visitor_key if verified_user else (visitor_id or "").strip()
+    effective_visitor_id = (
+        verified_user.session_visitor_key
+        if verified_user
+        else _reject_reserved_anonymous_visitor_id(visitor_id)
+    )
 
     if not effective_visitor_id:
         return VisitorHistoryResponse(session_id=None, status="active", messages=[])
 
+    hist_filters = [
+        ConversationSession.service_id == service.id,
+        ConversationSession.visitor_id == effective_visitor_id,
+    ]
+    if verified_user is None:
+        hist_filters.append(ConversationSession.external_user_id.is_(None))
     session_stmt = (
         select(ConversationSession)
         .options(selectinload(ConversationSession.messages))
-        .where(
-            ConversationSession.service_id == service.id,
-            ConversationSession.visitor_id == effective_visitor_id,
-        )
+        .where(*hist_filters)
     )
     session_res = await db.execute(session_stmt)
     session = session_res.scalar_one_or_none()
@@ -749,22 +778,29 @@ async def submit_message_feedback(
             )
 
     verified_user, _ = _resolve_enterprise_identity(service, x_syragent_identity)
-    effective_visitor_id = verified_user.session_visitor_key if verified_user else (payload.visitor_id or "").strip()
+    effective_visitor_id = (
+        verified_user.session_visitor_key
+        if verified_user
+        else _reject_reserved_anonymous_visitor_id(payload.visitor_id)
+    )
     if not effective_visitor_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Missing visitor_id or X-Syragent-Identity.",
         )
 
+    fb_filters = [
+        ChatMessageRecord.id == message_id,
+        ConversationSession.service_id == service.id,
+        ConversationSession.visitor_id == effective_visitor_id,
+        ChatMessageRecord.role == "assistant",
+    ]
+    if verified_user is None:
+        fb_filters.append(ConversationSession.external_user_id.is_(None))
     msg_stmt = (
         select(ChatMessageRecord)
         .join(ConversationSession, ChatMessageRecord.session_id == ConversationSession.id)
-        .where(
-            ChatMessageRecord.id == message_id,
-            ConversationSession.service_id == service.id,
-            ConversationSession.visitor_id == effective_visitor_id,
-            ChatMessageRecord.role == "assistant",
-        )
+        .where(*fb_filters)
     )
     msg_res = await db.execute(msg_stmt)
     msg = msg_res.scalar_one_or_none()
