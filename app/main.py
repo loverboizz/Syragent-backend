@@ -108,6 +108,47 @@ async def get_widget_js():
     return FileResponse(widget_path, media_type="application/javascript")
 
 
+# ---------------------------------------------------------------------------
+# Public integration docs for humans & AI agents (llms.txt standard)
+# ---------------------------------------------------------------------------
+from fastapi import HTTPException as _HTTPException
+from fastapi import Request as _Request
+from fastapi.responses import PlainTextResponse
+
+from app.services import integration_docs as _docs
+
+_MD_TYPE = "text/markdown; charset=utf-8"
+
+
+def _public_base(request: _Request) -> str:
+    base = str(request.base_url).rstrip("/")
+    if request.headers.get("x-forwarded-proto") == "https" and base.startswith("http://"):
+        base = "https://" + base[len("http://"):]
+    return base
+
+
+@app.get("/llms.txt", include_in_schema=False)
+async def llms_txt(request: _Request):
+    return PlainTextResponse(_docs.render_llms_txt(_public_base(request)), media_type=_MD_TYPE)
+
+
+@app.get("/llms-full.txt", include_in_schema=False)
+async def llms_full_txt(request: _Request, service_code: str | None = None):
+    return PlainTextResponse(
+        _docs.render_llms_full(_public_base(request), service_code=service_code), media_type=_MD_TYPE
+    )
+
+
+@app.get("/docs/{slug}.md", include_in_schema=False)
+async def integration_doc(slug: str, request: _Request, service_code: str | None = None):
+    if slug not in _docs.DOC_SLUGS:
+        raise _HTTPException(status_code=404, detail="Doc not found")
+    return PlainTextResponse(
+        _docs.render_doc(slug, api_base=_public_base(request), service_code=service_code),
+        media_type=_MD_TYPE,
+    )
+
+
 from fastapi import Request
 from fastapi.responses import JSONResponse
 

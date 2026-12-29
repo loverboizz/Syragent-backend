@@ -1343,7 +1343,7 @@ async def answer_rag_query(
                 operation_type
                 if operation_type == UsageOperationType.PLAYGROUND.value
                 else (
-                    UsageOperationType.REACT_AGENT.value
+                    UsageOperationType.REACT_LOOP.value
                     if trace_dict.get("tool_calls_count", 0) > 0
                     else operation_type
                 )

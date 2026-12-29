@@ -83,6 +83,18 @@ class Service(Base):
         comment="When True, public widget endpoints require a valid X-Syragent-Identity JWT",
     )
 
+    # --- Setup Center: widget install detection ---
+    widget_last_seen_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="Last time widget.js loaded config from a whitelisted origin",
+    )
+    widget_last_seen_origin: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="Origin (scheme://host[:port]) of the last widget load",
+    )
+
     # --- Timestamps ---
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

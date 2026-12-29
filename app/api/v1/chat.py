@@ -230,6 +230,35 @@ def _verify_origin_whitelist(
     return caller_host == allowed_host
 
 
+_WIDGET_SEEN_THROTTLE_SECONDS = 600
+
+
+async def _record_widget_seen(db: AsyncSession, service: Service, caller: str | None) -> None:
+    """Persist that widget.js was loaded from a real (whitelisted) origin. Never raises."""
+    if not caller:
+        return
+    try:
+        parsed = urlparse(caller)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return
+        origin_str = f"{parsed.scheme}://{parsed.netloc}"[:255]
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        last = getattr(service, "widget_last_seen_at", None)
+        if last is not None and (now - last).total_seconds() < _WIDGET_SEEN_THROTTLE_SECONDS \
+                and service.widget_last_seen_origin == origin_str:
+            return
+        service.widget_last_seen_at = now
+        service.widget_last_seen_origin = origin_str
+        await db.commit()
+    except Exception:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+
+
 def _resolve_enterprise_identity(
     service: Service,
     x_syragent_identity: str | None,
@@ -781,6 +810,9 @@ async def get_widget_config(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Forbidden: Domain not whitelisted for this service.",
         )
+
+    # Setup Center: record widget install (throttled to 1 write / 10 min per service)
+    await _record_widget_seen(db, service, origin or referer)
 
     default_cfg = {
         "agent_name": service.name or "Trợ Lý AI",

@@ -14,7 +14,7 @@ Handles:
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -325,6 +325,129 @@ async def get_service_llm_health(
 
     await verify_service_access(service_id, current_user, db)
     return get_llm_runtime_health()
+
+
+@router.get(
+    "/{service_id}/setup-status",
+    summary="Setup Center: auto-detected onboarding checklist for this service",
+)
+async def get_service_setup_status(
+    service_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_READ))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    from app.models.agent_tool import AgentTool
+    from app.models.conversation import ConversationSession
+    from app.models.usage import UsageLog, UsageOperationType
+
+    service = await verify_service_access(service_id, current_user, db)
+    agent = (await db.execute(select(Agent).where(Agent.service_id == service.id))).scalar_one_or_none()
+
+    chunk_count = 0
+    identity_tools: list[str] = []
+    if agent is not None:
+        chunk_count = (await db.execute(
+            select(func.count(KnowledgeChunk.id)).where(
+                KnowledgeChunk.agent_id == agent.id, KnowledgeChunk.is_active.is_(True)
+            )
+        )).scalar_one()
+        tools = (await db.execute(
+            select(AgentTool).where(AgentTool.agent_id == agent.id, AgentTool.is_active.is_(True))
+        )).scalars().all()
+        identity_tools = [t.name for t in tools if "{{$user_" in (t.endpoint_url or "")]
+
+    session_count = (await db.execute(
+        select(func.count(ConversationSession.id)).where(ConversationSession.service_id == service.id)
+    )).scalar_one()
+    verified_count = (await db.execute(
+        select(func.count(ConversationSession.id)).where(
+            ConversationSession.service_id == service.id,
+            ConversationSession.external_user_id.is_not(None),
+        )
+    )).scalar_one()
+    tool_success = (await db.execute(
+        select(func.count(UsageLog.id)).where(
+            UsageLog.service_id == service.id,
+            UsageLog.operation_type == UsageOperationType.REACT_LOOP.value,
+            UsageLog.status == "success",
+        )
+    )).scalar_one()
+
+    last_seen = service.widget_last_seen_at
+    steps = [
+        {"key": "knowledge", "done": chunk_count > 0, "detail": f"{chunk_count} đoạn tri thức đang bật"},
+        {
+            "key": "widget",
+            "done": last_seen is not None,
+            "detail": (
+                f"Phát hiện trên {service.widget_last_seen_origin} lúc {last_seen.isoformat()}"
+                if last_seen else "Chưa phát hiện widget được tải từ website trong whitelist"
+            ),
+        },
+        {"key": "first_chat", "done": session_count > 0, "detail": f"{session_count} cuộc trò chuyện"},
+        {"key": "identity", "done": verified_count > 0, "detail": f"{verified_count} phiên đã xác thực người dùng"},
+        {
+            "key": "identity_tool",
+            "done": bool(identity_tools) and tool_success > 0,
+            "detail": (
+                f"Tool cá nhân hóa: {', '.join(identity_tools)}" if identity_tools
+                else "Chưa có tool nào dùng {{$user_id}}"
+            ),
+        },
+    ]
+
+    warnings: list[str] = []
+    if identity_tools and verified_count == 0:
+        warnings.append(
+            "Có tool dùng {{$user_id}} nhưng chưa nhận được identity token hợp lệ nào. "
+            "Khách sẽ không tra cứu được dữ liệu cá nhân cho đến khi website gọi SyragentWidget.identify()."
+        )
+    if service.require_verified_identity and verified_count == 0 and session_count == 0:
+        warnings.append("Đang bật Strict mode: mọi khách chưa có JWT hợp lệ sẽ bị từ chối (401).")
+    if not service.is_active:
+        warnings.append("Dịch vụ đang tạm dừng: widget sẽ báo 'Service not found or is currently inactive'.")
+
+    return {
+        "service_id": str(service.id),
+        "service_code": service.code,
+        "service_url": service.service_url,
+        "require_verified_identity": bool(service.require_verified_identity),
+        "steps": steps,
+        "warnings": warnings,
+    }
+
+
+@router.get(
+    "/{service_id}/ai-kit.zip",
+    summary="Download AI Agent integration kit (SKILL.md + AGENTS.md), never contains secrets",
+)
+async def download_service_ai_kit(
+    service_id: uuid.UUID,
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_READ))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    request: Request,
+    level: int = 2,
+):
+    from fastapi.responses import Response
+
+    from app.services.integration_docs import build_ai_kit_zip
+
+    service = await verify_service_access(service_id, current_user, db)
+    api_base = str(request.base_url).rstrip("/")
+    if request.headers.get("x-forwarded-proto") == "https" and api_base.startswith("http://"):
+        api_base = "https://" + api_base[len("http://"):]
+    data = build_ai_kit_zip(
+        service_code=service.code,
+        service_name=service.name,
+        service_url=service.service_url,
+        api_base=api_base,
+        level=2 if level != 1 else 1,
+    )
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="syragent-ai-kit-{service.code}.zip"'},
+    )
 
 
 @router.post(

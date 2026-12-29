@@ -1,0 +1,33 @@
+# Syragent Quickstart: nhúng Chat Widget (Mức 1)
+
+> Dịch vụ: `__SERVICE_CODE__` · API: `__API_BASE__` · Website được phép (whitelist): `__SERVICE_URL__`
+
+Mức 1 cho trợ lý AI trả lời từ Kho tri thức (RAG). Không cần viết code backend.
+
+## 1. Điều kiện
+- Đã tạo dịch vụ trên Syragent Dashboard và nạp ít nhất 1 tài liệu ở **Kho Tri thức & RAG**.
+- Domain website trùng với whitelist `__SERVICE_URL__` (khác port vẫn được, khác domain sẽ bị chặn 403).
+
+## 2. Nhúng widget
+Dán đoạn sau ngay trước thẻ `</body>` của layout chung (mọi trang đều dùng):
+
+```html
+<script src="__API_BASE__/widget.js" data-service="__SERVICE_CODE__" defer></script>
+```
+
+Theo framework:
+- **HTML / PHP / Laravel Blade / Django template:** dán vào file layout gốc (`layouts/app.blade.php`, `base.html`...).
+- **React (Vite/CRA):** dán vào `index.html`.
+- **Next.js (App Router):** trong `app/layout.tsx`:
+  ```tsx
+  import Script from "next/script";
+  // trong <body>:
+  <Script src="__API_BASE__/widget.js" data-service="__SERVICE_CODE__" strategy="afterInteractive" />
+  ```
+
+## 3. Kiểm tra
+1. Mở website, thấy nút chat ở góc màn hình.
+2. Trên Dashboard → **Cài đặt & Tích hợp**, bước "Cài widget lên website" chuyển xanh (cập nhật tối đa 10 phút một lần).
+3. Gửi thử một câu hỏi có trong tài liệu.
+
+Muốn trợ lý nhận diện khách đã đăng nhập và tra cứu dữ liệu riêng (đơn hàng, hợp đồng...): xem `identity-verification.md`.
