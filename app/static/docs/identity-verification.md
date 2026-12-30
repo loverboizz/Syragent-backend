@@ -1,8 +1,8 @@
 # Syragent: Xác thực người dùng doanh nghiệp (Mức 2)
 
-> Dịch vụ: `__SERVICE_CODE__` · API: `__API_BASE__`
+> Dịch vụ: `__SERVICE_CODE__` · Máy chủ Syragent (tải Widget): `__API_BASE__`
 
-Website của bạn ký một **JWT HS256** cho người dùng đang đăng nhập rồi đưa cho widget. Syragent kiểm tra chữ ký bằng **Identity Secret** của dịch vụ, từ đó biết chính xác khách là ai. Đây là cùng mô hình "Identity Verification" của Intercom/Zendesk.
+Backend **của doanh nghiệp bạn** ký một **JWT HS256** cho người dùng đang đăng nhập rồi trả về cho frontend để đưa vào Chat Widget. Syragent kiểm tra chữ ký bằng **Identity Secret** của dịch vụ, từ đó biết chính xác khách là ai (cùng mô hình Identity Verification của Intercom/Zendesk).
 
 ## Hai chuỗi hay bị nhầm
 
@@ -27,8 +27,8 @@ Website của bạn ký một **JWT HS256** cho người dùng đang đăng nh�
 SYRAGENT_IDENTITY_SECRET=syr_id_...   # dán Identity Secret vừa copy, không kèm dấu < > hay ngoặc kép thừa
 ```
 
-## 2. Route ký token (backend)
-Yêu cầu: route chỉ trả token cho người **đã đăng nhập**, `sub` lấy từ session phía server (không nhận từ client).
+## 2. Route ký token (trên Backend của doanh nghiệp bạn)
+Yêu cầu: thêm 1 route vào nhóm route xác thực sẵn có của dự án bạn (ví dụ `GET /api/auth/chat-token`, đặt theo quy ước đường dẫn của dự án — không cần tạo prefix tên hãng). Route chỉ trả token cho người **đã đăng nhập**, `sub` lấy từ session phía server (không nhận từ client).
 
 Claims:
 | Claim | Bắt buộc | Ghi chú |
@@ -41,7 +41,7 @@ Claims:
 ```js
 import jwt from "jsonwebtoken";
 
-app.get("/api/syragent-token", requireAuth, (req, res) => {
+app.get("/api/auth/chat-token", requireAuth, (req, res) => {
   const identity_token = jwt.sign(
     { sub: String(req.user.id), name: req.user.name, email: req.user.email, role: req.user.role },
     process.env.SYRAGENT_IDENTITY_SECRET,
@@ -51,7 +51,7 @@ app.get("/api/syragent-token", requireAuth, (req, res) => {
 });
 ```
 
-**Next.js (App Router)** — `app/api/syragent-token/route.ts`
+**Next.js (App Router)** — `app/api/auth/chat-token/route.ts`
 ```ts
 import jwt from "jsonwebtoken";
 import { auth } from "@/auth"; // cơ chế đăng nhập sẵn có của dự án
@@ -73,8 +73,8 @@ export async function GET() {
 import os, time, jwt
 from fastapi import Depends
 
-@app.get("/api/syragent-token")
-def syragent_token(user = Depends(get_current_user)):
+@app.get("/api/auth/chat-token")
+def chat_identity_token(user = Depends(get_current_user)):
     token = jwt.encode(
         {"sub": str(user.id), "name": user.name, "email": user.email, "role": user.role,
          "exp": int(time.time()) + 1800},
@@ -91,7 +91,7 @@ from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 
 @login_required
-def syragent_token(request):
+def chat_identity_token(request):
     u = request.user
     token = jwt.encode(
         {"sub": str(u.pk), "name": u.get_full_name(), "email": u.email, "exp": int(time.time()) + 1800},
@@ -104,7 +104,7 @@ def syragent_token(request):
 ```php
 use Firebase\JWT\JWT;
 
-Route::middleware('auth')->get('/api/syragent-token', function () {
+Route::middleware('auth')->get('/api/auth/chat-token', function () {
     $u = auth()->user();
     $token = JWT::encode([
         'sub' => (string) $u->id, 'name' => $u->name, 'email' => $u->email,
@@ -118,8 +118,8 @@ Route::middleware('auth')->get('/api/syragent-token', function () {
 Widget đã nhúng theo `quickstart.md`. Sau khi người dùng đăng nhập (và mỗi lần tải trang khi đang đăng nhập):
 
 ```js
-async function fetchSyragentToken() {
-  const r = await fetch("/api/syragent-token", { credentials: "same-origin" });
+async function fetchChatIdentityToken() {
+  const r = await fetch("/api/auth/chat-token", { credentials: "same-origin" });
   return r.ok ? (await r.json()).identity_token : "";
 }
 
@@ -129,8 +129,8 @@ function whenSyragentReady(cb) {
 }
 
 whenSyragentReady(async (w) => {
-  w.onTokenExpired = fetchSyragentToken;          // token hết hạn giữa phiên: widget tự xin token mới và gửi lại tin nhắn
-  const token = await fetchSyragentToken();
+  w.onTokenExpired = fetchChatIdentityToken;      // token hết hạn giữa phiên: widget tự xin token mới và gửi lại tin nhắn
+  const token = await fetchChatIdentityToken();
   if (token) await w.identify({ identity_token: token });
 });
 

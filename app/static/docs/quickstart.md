@@ -1,6 +1,6 @@
 # Syragent Quickstart: nhúng Chat Widget (Mức 1)
 
-> Dịch vụ: `__SERVICE_CODE__` · API: `__API_BASE__` · Website được phép (whitelist): `__SERVICE_URL__`
+> Dịch vụ: `__SERVICE_CODE__` · Máy chủ Syragent (tải Widget): `__API_BASE__` · Website được phép (whitelist): `__SERVICE_URL__`
 
 Mức 1 cho trợ lý AI trả lời từ Kho tri thức (RAG). Không cần viết code backend.
 
@@ -27,7 +27,7 @@ Theo framework:
 
 ## 3. Kiểm tra
 1. Mở website, thấy nút chat ở góc màn hình.
-2. Trên Dashboard → chọn dịch vụ `__SERVICE_CODE__` → **Tổng quan dịch vụ**, mục "Nhúng Chat Widget lên website" tự động chuyển xanh (cập nhật tối đa 10 phút một lần).
-3. Gửi thử một câu hỏi có trong tài liệu.
+2. Trên Dashboard → chọn dịch vụ `__SERVICE_CODE__` → **Tổng quan dịch vụ**, bước "Nhúng Chat Widget lên website" tự động chuyển xanh (cập nhật tối đa 10 phút một lần).
+3. Gửi thử một câu hỏi có trong tài liệu và kiểm tra phản hồi tại tab **Cuộc trò chuyện**.
 
-Muốn trợ lý nhận diện khách đã đăng nhập và tra cứu dữ liệu riêng (đơn hàng, hợp đồng...): xem `identity-verification.md`.
+Muốn trợ lý nhận diện khách đã đăng nhập và gọi API nghiệp vụ của bạn (đơn hàng, hợp đồng...): xem tiếp `identity-verification.md` rồi `tools-zero-trust.md`.

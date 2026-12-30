@@ -17,9 +17,10 @@ TEMPLATES_DIR = APP_DIR / "integration_templates"
 
 # Ordered whitelist of public docs: (slug, title, one-line summary)
 DOC_PAGES: list[tuple[str, str, str]] = [
-    ("quickstart", "Quickstart: nhúng Chat Widget", "Nhúng widget trả lời từ Kho tri thức, không cần backend"),
-    ("identity-verification", "Xác thực người dùng doanh nghiệp", "Ký JWT HS256, identify / onTokenExpired / logout, Strict mode"),
-    ("tools-zero-trust", "Tool cá nhân hóa Zero-Trust", "{{$user_id}}, header X-Syragent-*, xác minh chữ ký tại API"),
+    ("overview", "Tổng quan: Syragent là gì & Cách dùng", "Kiến trúc 2 máy chủ, lộ trình 5 bước và quy tắc tích hợp chuẩn"),
+    ("quickstart", "Quickstart: nhúng Chat Widget (Mức 1)", "Nhúng widget trả lời từ Kho tri thức RAG, không cần code backend"),
+    ("identity-verification", "Xác thực người dùng doanh nghiệp (Mức 2)", "Ký JWT HS256 ở backend, identify / onTokenExpired / logout, Strict mode"),
+    ("tools-zero-trust", "Công cụ gọi API doanh nghiệp (Zero-Trust)", "Endpoint API doanh nghiệp, biến {{$user_id}}, xác minh HMAC & mẫu JSON"),
     ("troubleshooting", "Xử lý lỗi thường gặp", "Bảng triệu chứng, nguyên nhân, cách sửa"),
 ]
 DOC_SLUGS = {slug for slug, _, _ in DOC_PAGES}
@@ -80,17 +81,20 @@ def _agent_execution_header(
         if lvl == 1
         else "1. Gắn thẻ `<script>` của widget trước `</body>` trong layout chung của dự án.\n"
         "2. Tạo biến môi trường backend `SYRAGENT_IDENTITY_SECRET` (KHÔNG hardcode, KHÔNG đưa vào frontend/git).\n"
-        "3. Tạo route backend (vd `GET /api/syragent-token`) kiểm tra đăng nhập và ký JWT HS256 (`sub`, `exp`, `name`, `email`, `role`).\n"
+        "3. Tạo 1 route auth trên backend của dự án hiện tại (vd `GET /api/auth/chat-token`) kiểm tra đăng nhập và ký JWT HS256 (`sub`, `exp`, `name`, `email`, `role`).\n"
         "4. Tại frontend khi user đã đăng nhập, gọi `window.SyragentWidget.identify({ identity_token })`, đăng ký `onTokenExpired` và gọi `logout()` khi đăng xuất.\n"
-        "5. (Khuyến nghị) Xác minh header `X-Syragent-Signature` (HMAC-SHA256) và `X-Syragent-User-Id` ở các API trả dữ liệu cá nhân."
+        "5. Gắn xác minh header `X-Syragent-Signature` (HMAC-SHA256) và `X-Syragent-User-Id` trực tiếp lên các API nghiệp vụ sẵn có của dự án (vd `/api/orders`, `/api/bookings` — KHÔNG trỏ Tool về máy chủ Syragent).\n"
+        "6. Xuất sẵn khối JSON cấu hình Tool (trỏ vào URL HTTPS công khai của chính dự án doanh nghiệp) để người dùng dán vào nút \"Nhập nhanh từ JSON\" trên Syragent Dashboard."
     )
     return "\n".join([
         "## Hướng dẫn dành cho AI Coding Agent (Antigravity / Claude Code / Cursor / Codex)",
         "",
         f"- **Mã dịch vụ (`data-service`):** `{service_code}`",
-        f"- **Syragent API Base:** `{api_base.rstrip('/')}`",
+        f"- **Máy chủ Syragent (chỉ dùng tải `widget.js`, KHÔNG dùng làm Tool Endpoint):** `{api_base.rstrip('/')}`",
         f"- **Mức tích hợp yêu cầu:** {scope_desc}",
-        "- **Quy tắc bảo mật bắt buộc:** Tuyệt đối KHÔNG ghi `SYRAGENT_IDENTITY_SECRET` vào mã nguồn frontend, file commit lên git, hoặc trả ra trình duyệt.",
+        "- **Quy tắc bảo mật & kiến trúc bắt buộc:**",
+        "  - Tuyệt đối KHÔNG ghi `SYRAGENT_IDENTITY_SECRET` vào mã nguồn frontend, file commit lên git, hoặc trả ra trình duyệt.",
+        "  - Endpoint của Tool PHẢI là URL HTTPS công khai thuộc backend của chính dự án doanh nghiệp (ví dụ `https://api.doanhnghiep.vn/api/orders?customer_id={{$user_id}}`), tuyệt đối KHÔNG trỏ về máy chủ Syragent và KHÔNG chế đường dẫn giả mang tên nhà cung cấp.",
         "",
         "### Trình tự thực hiện đề xuất",
         steps,
@@ -132,7 +136,7 @@ def render_llms_full(
     lvl = 1 if level == 1 else 2
     code = safe_service_code(service_code)
     selected_slugs = (
-        ("quickstart", "troubleshooting")
+        ("overview", "quickstart", "troubleshooting")
         if lvl == 1
         else tuple(slug for slug, _, _ in DOC_PAGES)
     )
@@ -159,7 +163,7 @@ def render_readme(
     base = api_base.rstrip("/")
     selected_docs = [
         item for item in DOC_PAGES
-        if lvl == 2 or item[0] in ("quickstart", "troubleshooting")
+        if lvl == 2 or item[0] in ("overview", "quickstart", "troubleshooting")
     ]
     toc_lines = [f"- **{idx}. {title}** — {summary}" for idx, (_, title, summary) in enumerate(selected_docs, 1)]
     parts = [
@@ -178,7 +182,7 @@ def render_readme(
     return "\n".join(parts)
 
 
-_LEVEL2_STEPS = """3. **Backend token route** (e.g. `GET /api/syragent-token`): require login, sign HS256 JWT with
+_LEVEL2_STEPS = """3. **Backend token route** (add to existing auth routes, e.g. `GET /api/auth/chat-token`): require login, sign HS256 JWT with
    `sub` (string user id), `exp` (now + 30 min), optional `name`, `email`, `role`, using
    `SYRAGENT_IDENTITY_SECRET`. Return `{ "identity_token": "<jwt>" }`. Framework examples:
    `__API_BASE__/docs/identity-verification.md`.
@@ -187,12 +191,14 @@ _LEVEL2_STEPS = """3. **Backend token route** (e.g. `GET /api/syragent-token`): 
    - set `window.SyragentWidget.onTokenExpired = async () => <fetch token route, return identity_token>`,
    - fetch a token and call `window.SyragentWidget.identify({ identity_token })`,
    - in the existing logout flow call `window.SyragentWidget?.logout()`.
-5. **(Recommended) Verify Syragent tool calls** on APIs exposed to Syragent tools: middleware checking
+5. **(Recommended) Verify Syragent tool calls** directly on the enterprise's own business API routes (e.g. `/api/orders`,
+   `/api/bookings` — NEVER point tool endpoints to the Syragent host): middleware checking
    `X-Syragent-Signature` = `sha256=` + HMAC-SHA256(secret, `"{X-Syragent-Timestamp}.{X-Syragent-User-Id}." + raw_body`),
    timestamp within ±300 s, constant-time compare; then use `X-Syragent-User-Id` as the user and reject (403)
    any request param that asks for a different user. Examples: `__API_BASE__/docs/tools-zero-trust.md`.
-6. **Tell the user** to configure tools in Syragent Dashboard with `{{$user_id}}` in the URL
-   (e.g. `https://<public-api>/orders?customer_id={{$user_id}}`) and NOT to declare `user_id` as a tool parameter.
+6. **Output ready-to-import Tool JSON** for the user's real public HTTPS business endpoints using `{{$user_id}}` in the URL
+   (e.g. `https://<enterprise-public-api>/api/orders?customer_id={{$user_id}}`) with NO `user_id` parameter in `parameters_schema`,
+   so the user can paste it into "Nhập nhanh từ JSON" in Syragent Dashboard → Công cụ & Hành động.
 """
 
 _LEVEL2_CHECKS = """- [ ] Token route returns 401 when logged out and a 3-part JWT when logged in.
