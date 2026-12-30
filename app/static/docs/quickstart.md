@@ -27,7 +27,7 @@ Theo framework:
 
 ## 3. Kiểm tra
 1. Mở website, thấy nút chat ở góc màn hình.
-2. Trên Dashboard → **Quản lý Dịch vụ** → **Lấy mã nhúng Widget**, mục trạng thái "Cài đặt Widget lên Website" tự động chuyển xanh (cập nhật tối đa 10 phút một lần).
+2. Trên Dashboard → chọn dịch vụ `__SERVICE_CODE__` → **Tổng quan dịch vụ**, mục "Nhúng Chat Widget lên website" tự động chuyển xanh (cập nhật tối đa 10 phút một lần).
 3. Gửi thử một câu hỏi có trong tài liệu.
 
 Muốn trợ lý nhận diện khách đã đăng nhập và tra cứu dữ liệu riêng (đơn hàng, hợp đồng...): xem `identity-verification.md`.

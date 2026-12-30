@@ -9,7 +9,7 @@ Website của bạn ký một **JWT HS256** cho người dùng đang đăng nh�
 | | Identity Secret | identity_token |
 | :--- | :--- | :--- |
 | Là gì | Khóa bí mật của dịch vụ | JWT cấp cho từng khách |
-| Lấy ở đâu | Dashboard → Lấy mã nhúng → Xác thực User → nút Copy | Backend của bạn ký ra |
+| Lấy ở đâu | Dashboard → chọn dịch vụ → Cài đặt dịch vụ → Xác thực người dùng → Copy | Backend của bạn ký ra |
 | Dạng | Chuỗi ngẫu nhiên, không có dấu chấm | `eyJ...`.`eyJ...`.`...` (3 phần) |
 | Để ở đâu | Chỉ biến môi trường backend `SYRAGENT_IDENTITY_SECRET` | Gửi xuống frontend, truyền vào `identify()` |
 
@@ -17,11 +17,11 @@ Website của bạn ký một **JWT HS256** cho người dùng đang đăng nh�
 
 ## 1. Biến môi trường (backend)
 
-**Cách lấy `Identity Secret` trên Syragent Dashboard:**
-1. Đăng nhập **Syragent Dashboard** → vào **Quản lý Dịch vụ** (hoặc bảng dịch vụ ở **Tổng quan**).
-2. Chọn dịch vụ `__SERVICE_CODE__` → bấm **Lấy mã nhúng Widget** (hoặc nút **Mã nhúng**).
-3. Chuyển sang tab **Xác thực User doanh nghiệp** → bấm **Copy** ở ô **Identity Secret** (chuỗi bắt đầu bằng `syr_id_...`; yêu cầu tài khoản có quyền `service:update`).
-4. Dán vào file `.env` (hoặc mục *Environment Variables* trên server) ở **Backend của doanh nghiệp**, sau đó khởi động lại backend:
+**Cách lấy Identity Secret trên Syragent Dashboard:**
+1. Đăng nhập **Syragent Dashboard** → chọn dịch vụ `__SERVICE_CODE__` ở danh sách dịch vụ.
+2. Trong thanh điều hướng bên trái, vào **Cài đặt dịch vụ** → mục **Xác thực người dùng doanh nghiệp (Mức 2)**.
+3. Bấm **Copy** ở ô **Identity Secret** (chuỗi bắt đầu bằng `syr_id_...`; yêu cầu tài khoản có quyền `service:update`).
+4. Dán vào file `.env` (hoặc mục **Environment Variables** trên server) ở **Backend của doanh nghiệp**, sau đó khởi động lại backend:
 
 ```env
 SYRAGENT_IDENTITY_SECRET=syr_id_...   # dán Identity Secret vừa copy, không kèm dấu < > hay ngoặc kép thừa
