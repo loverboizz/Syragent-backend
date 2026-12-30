@@ -38,7 +38,29 @@ async def test_public_docs_routes():
 
         r = await c.get("/llms-full.txt")
         assert r.status_code == 200 and "Xử lý lỗi thường gặp" in r.text
-    print("[PASS] /llms.txt, /llms-full.txt, /docs/*.md (whitelist, placeholders, service_code fill)")
+        assert "Hướng dẫn dành cho AI Coding Agent" in r.text
+
+        # Level 1 llms-full.txt should stay concise without Level 2 JWT/HMAC chapters
+        r1 = await c.get("/llms-full.txt", params={"service_code": "shop-pee", "level": 1})
+        assert r1.status_code == 200
+        assert 'data-service="shop-pee"' in r1.text
+        assert "# Syragent: Xác thực người dùng doanh nghiệp" not in r1.text
+        assert "X-Syragent-Signature" not in r1.text
+
+        # /README.md standalone & downloadable
+        r_readme = await c.get("/README.md", params={"service_code": "shop-pee", "level": 2, "download": "true"})
+        assert r_readme.status_code == 200
+        assert "text/markdown" in r_readme.headers["content-type"]
+        assert "SYRAGENT_README_shop-pee.md" in r_readme.headers.get("content-disposition", "")
+        assert "## Mục lục" in r_readme.text and 'data-service="shop-pee"' in r_readme.text
+
+        # Public docs catalog JSON
+        r_cat = await c.get("/api/v1/public/docs")
+        assert r_cat.status_code == 200
+        cat_data = r_cat.json()
+        assert len(cat_data["docs"]) == len(DOC_SLUGS)
+        assert cat_data["readme_md"] == "http://test/README.md"
+    print("[PASS] /llms.txt, /llms-full.txt (L1/L2), /README.md, /docs/*.md, /api/v1/public/docs")
 
 
 def test_ai_kit_zip():

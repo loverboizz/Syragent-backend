@@ -132,10 +132,33 @@ async def llms_txt(request: _Request):
 
 
 @app.get("/llms-full.txt", include_in_schema=False)
-async def llms_full_txt(request: _Request, service_code: str | None = None):
+async def llms_full_txt(request: _Request, service_code: str | None = None, level: int = 2):
+    lvl = 1 if level == 1 else 2
     return PlainTextResponse(
-        _docs.render_llms_full(_public_base(request), service_code=service_code), media_type=_MD_TYPE
+        _docs.render_llms_full(_public_base(request), service_code=service_code, level=lvl),
+        media_type=_MD_TYPE,
     )
+
+
+@app.get("/README.md", include_in_schema=False)
+async def integration_readme(
+    request: _Request,
+    service_code: str | None = None,
+    level: int = 2,
+    download: bool = False,
+):
+    lvl = 1 if level == 1 else 2
+    safe_code = _docs.safe_service_code(service_code)
+    content = _docs.render_readme(_public_base(request), service_code=service_code, level=lvl)
+    headers: dict[str, str] = {}
+    if download:
+        fname = (
+            f"SYRAGENT_README_{safe_code}.md"
+            if safe_code != _docs.PLACEHOLDER_CODE
+            else "SYRAGENT_INTEGRATION_README.md"
+        )
+        headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+    return PlainTextResponse(content, media_type=_MD_TYPE, headers=headers)
 
 
 @app.get("/docs/{slug}.md", include_in_schema=False)
@@ -146,6 +169,18 @@ async def integration_doc(slug: str, request: _Request, service_code: str | None
         _docs.render_doc(slug, api_base=_public_base(request), service_code=service_code),
         media_type=_MD_TYPE,
     )
+
+
+@app.get("/api/v1/public/docs", include_in_schema=False)
+async def public_docs_catalog(request: _Request):
+    base = _public_base(request)
+    return {
+        "api_base": base,
+        "docs": _docs.get_doc_catalog(),
+        "llms_txt": f"{base}/llms.txt",
+        "llms_full_txt": f"{base}/llms-full.txt",
+        "readme_md": f"{base}/README.md",
+    }
 
 
 from fastapi import Request

@@ -53,6 +53,51 @@ def render_doc(slug: str, *, api_base: str, service_code: str | None = None, ser
     )
 
 
+def get_doc_catalog() -> list[dict[str, str]]:
+    """Return ordered public metadata for the Frontend Docs Portal."""
+    return [
+        {"slug": slug, "title": title, "summary": summary}
+        for slug, title, summary in DOC_PAGES
+    ]
+
+
+def _agent_execution_header(
+    *,
+    api_base: str,
+    service_code: str,
+    level: int,
+) -> str:
+    lvl = 1 if level == 1 else 2
+    scope_desc = (
+        "Mức 1 — Chỉ nhúng Chat Widget + Kho tri thức RAG (không cần code backend)"
+        if lvl == 1
+        else "Mức 2 — Chat Widget + Xác thực người dùng doanh nghiệp (JWT HS256) + Công cụ Zero-Trust HMAC"
+    )
+    steps = (
+        "1. Gắn đúng 1 thẻ `<script>` của widget trước `</body>` trong layout chung của dự án.\n"
+        "2. Xác nhận domain website khớp với Website Whitelist trong Syragent Dashboard.\n"
+        "3. Mở trang kiểm tra nút chat hiển thị và gửi thử 1 câu hỏi."
+        if lvl == 1
+        else "1. Gắn thẻ `<script>` của widget trước `</body>` trong layout chung của dự án.\n"
+        "2. Tạo biến môi trường backend `SYRAGENT_IDENTITY_SECRET` (KHÔNG hardcode, KHÔNG đưa vào frontend/git).\n"
+        "3. Tạo route backend (vd `GET /api/syragent-token`) kiểm tra đăng nhập và ký JWT HS256 (`sub`, `exp`, `name`, `email`, `role`).\n"
+        "4. Tại frontend khi user đã đăng nhập, gọi `window.SyragentWidget.identify({ identity_token })`, đăng ký `onTokenExpired` và gọi `logout()` khi đăng xuất.\n"
+        "5. (Khuyến nghị) Xác minh header `X-Syragent-Signature` (HMAC-SHA256) và `X-Syragent-User-Id` ở các API trả dữ liệu cá nhân."
+    )
+    return "\n".join([
+        "## Hướng dẫn dành cho AI Coding Agent (Antigravity / Claude Code / Cursor / Codex)",
+        "",
+        f"- **Mã dịch vụ (`data-service`):** `{service_code}`",
+        f"- **Syragent API Base:** `{api_base.rstrip('/')}`",
+        f"- **Mức tích hợp yêu cầu:** {scope_desc}",
+        "- **Quy tắc bảo mật bắt buộc:** Tuyệt đối KHÔNG ghi `SYRAGENT_IDENTITY_SECRET` vào mã nguồn frontend, file commit lên git, hoặc trả ra trình duyệt.",
+        "",
+        "### Trình tự thực hiện đề xuất",
+        steps,
+        "",
+    ])
+
+
 def render_llms_txt(api_base: str) -> str:
     base = api_base.rstrip("/")
     lines = [
@@ -61,21 +106,75 @@ def render_llms_txt(api_base: str) -> str:
         "> Nền tảng SaaS trợ lý AI nhúng (Chat Widget) cho doanh nghiệp: RAG trên tài liệu riêng, "
         "tool gọi API doanh nghiệp, xác thực người dùng cuối bằng JWT HS256 và Action Gateway Zero-Trust.",
         "",
-        "Thêm `?service_code=<mã dịch vụ>` vào URL bất kỳ trang bên dưới để nhận code mẫu điền sẵn mã dịch vụ.",
+        "Thêm `?service_code=<mã dịch vụ>` (và tùy chọn `&level=1` hoặc `&level=2`) vào URL bên dưới để nhận code mẫu điền sẵn mã dịch vụ.",
         "",
         "## Docs",
         "",
     ]
     lines += [f"- [{title}]({base}/docs/{slug}.md): {summary}" for slug, title, summary in DOC_PAGES]
-    lines += ["", "## Optional", "", f"- [Toàn bộ tài liệu trong 1 file]({base}/llms-full.txt)", ""]
+    lines += [
+        "",
+        "## Optional",
+        "",
+        f"- [Toàn bộ tài liệu cho AI Agent (1 file)]({base}/llms-full.txt)",
+        f"- [README tích hợp chuẩn Markdown]({base}/README.md)",
+        "",
+    ]
     return "\n".join(lines)
 
 
-def render_llms_full(api_base: str, service_code: str | None = None, service_url: str | None = None) -> str:
-    parts = [render_llms_txt(api_base)]
-    for slug, _, _ in DOC_PAGES:
+def render_llms_full(
+    api_base: str,
+    service_code: str | None = None,
+    service_url: str | None = None,
+    level: int = 2,
+) -> str:
+    lvl = 1 if level == 1 else 2
+    code = safe_service_code(service_code)
+    selected_slugs = (
+        ("quickstart", "troubleshooting")
+        if lvl == 1
+        else tuple(slug for slug, _, _ in DOC_PAGES)
+    )
+    parts = [
+        render_llms_txt(api_base),
+        "\n---\n",
+        _agent_execution_header(api_base=api_base, service_code=code, level=lvl),
+    ]
+    for slug in selected_slugs:
         parts.append("\n---\n")
-        parts.append(render_doc(slug, api_base=api_base, service_code=service_code, service_url=service_url))
+        parts.append(render_doc(slug, api_base=api_base, service_code=code, service_url=service_url))
+    return "\n".join(parts)
+
+
+def render_readme(
+    api_base: str,
+    service_code: str | None = None,
+    service_url: str | None = None,
+    level: int = 2,
+) -> str:
+    """Render a standalone, copy-paste-ready Markdown README for both developers and AI Agents."""
+    lvl = 1 if level == 1 else 2
+    code = safe_service_code(service_code)
+    base = api_base.rstrip("/")
+    selected_docs = [
+        item for item in DOC_PAGES
+        if lvl == 2 or item[0] in ("quickstart", "troubleshooting")
+    ]
+    toc_lines = [f"- **{idx}. {title}** — {summary}" for idx, (_, title, summary) in enumerate(selected_docs, 1)]
+    parts = [
+        f"# Syragent — Hướng dẫn tích hợp (`{code}`)",
+        "",
+        f"> Tài liệu duy nhất cho cả lập trình viên và AI Agent · Mức tích hợp: **Mức {lvl}** · API: `{base}`",
+        "",
+        "## Mục lục",
+        *toc_lines,
+        "",
+        _agent_execution_header(api_base=base, service_code=code, level=lvl),
+    ]
+    for slug, _, _ in selected_docs:
+        parts.append("\n---\n")
+        parts.append(render_doc(slug, api_base=base, service_code=code, service_url=service_url))
     return "\n".join(parts)
 
 

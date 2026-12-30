@@ -1,4 +1,4 @@
-﻿"""
+"""
 Pydantic Schemas for AgentTool entity.
 Used for creating, updating, querying, and testing custom enterprise API tools.
 """
