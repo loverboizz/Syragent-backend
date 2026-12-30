@@ -92,12 +92,18 @@ OPENROUTER_MODEL_MAP: dict[str, str] = {
     "deepseek-chat": "deepseek/deepseek-chat",
     "gpt-4o-mini": "openai/gpt-4o-mini",
     "gpt-4o": "openai/gpt-4o",
-    "claude-3-5-sonnet-latest": "anthropic/claude-sonnet-5.5",
-    "claude-3-5-haiku-latest": "anthropic/claude-haiku-5.5",
+    "claude-3-5-sonnet-latest": "anthropic/claude-3.5-sonnet",
+    "claude-3-5-haiku-latest": "anthropic/claude-3.5-haiku",
     "models/gemini-3.6-flash": "google/gemini-3.6-flash",
     "gemini-3.6-flash": "google/gemini-3.6-flash",
+    "models/gemini-2.5-flash": "google/gemini-3.6-flash",
+    "gemini-2.5-flash": "google/gemini-3.6-flash",
+    "models/gemini-1.5-flash": "google/gemini-3.6-flash",
     "models/gemini-3.1-pro-preview": "google/gemini-3.1-pro-preview",
     "gemini-3.1-pro-preview": "google/gemini-3.1-pro-preview",
+    "models/gemini-2.5-pro": "google/gemini-3.1-pro-preview",
+    "gemini-2.5-pro": "google/gemini-3.1-pro-preview",
+    "models/gemini-1.5-pro": "google/gemini-3.1-pro-preview",
 }
 
 
@@ -792,6 +798,8 @@ def _resolve_managed_provider_and_key(agent: Agent) -> tuple[str, str, str]:
 
     if api_key.startswith("sk-or-v1-"):
         provider = "openrouter"
+        if "gemini" in model_name.lower():
+            model_name = _normalize_gemini_model(model_name)
         model_name = OPENROUTER_MODEL_MAP.get(model_name, model_name)
 
     return provider, model_name, api_key
@@ -1046,7 +1054,22 @@ def build_rag_messages(
 
     user_parts.append(query)
     messages.append({"role": "user", "content": "\n\n".join(user_parts)})
-    return system_instruction, messages
+
+    # Enforce strict role alternation (drop leading assistant turns, merge consecutive identical roles)
+    # so Anthropic Messages API and Gemini never reject malformed turn sequences with HTTP 400.
+    while messages and messages[0]["role"] == "assistant":
+        messages.pop(0)
+    normalized_messages: list[dict[str, str]] = []
+    for msg in messages:
+        if normalized_messages and normalized_messages[-1]["role"] == msg["role"]:
+            normalized_messages[-1] = {
+                "role": msg["role"],
+                "content": f"{normalized_messages[-1]['content']}\n\n{msg['content']}",
+            }
+        else:
+            normalized_messages.append(msg)
+
+    return system_instruction, normalized_messages
 
 
 def build_rag_prompt(
@@ -1284,7 +1307,7 @@ async def answer_rag_query(
                 )
             elif provider == "anthropic" and openrouter_key:
                 actual_provider = "openrouter"
-                actual_model = OPENROUTER_MODEL_MAP.get(model_name, "anthropic/claude-sonnet-5.5")
+                actual_model = OPENROUTER_MODEL_MAP.get(model_name, "anthropic/claude-3.5-sonnet")
                 fallback_used = True
                 answer, trace_dict = await run_react_agent_openai(
                     api_key=openrouter_key,
@@ -1302,12 +1325,16 @@ async def answer_rag_query(
                     company_id=company_id,
                 )
             else:
-                # Fallback to Gemini ReAct only if direct Anthropic key has no OpenRouter key
+                # Fallback to Gemini ReAct only when GOOGLE_API_KEY is configured (never leak Anthropic key to Google)
+                if not settings.GOOGLE_API_KEY:
+                    raise ValueError(
+                        "Anthropic ReAct yêu cầu OPENROUTER_API_KEY hoặc GOOGLE_API_KEY để dự phòng."
+                    )
                 actual_provider = "google"
                 actual_model = "models/gemini-3.6-flash"
                 fallback_used = provider != "google"
                 answer, trace_dict = await run_react_agent_gemini(
-                    api_key=settings.GOOGLE_API_KEY or api_key,
+                    api_key=settings.GOOGLE_API_KEY,
                     model_name=actual_model,
                     system_instruction=system_instruction,
                     query=query,
@@ -1922,9 +1949,12 @@ async def stream_rag_query(
                 is_estimated=True,
                 status="error",
             )
-        err_detail = (
-            str(exc).strip()
-            or f"{type(exc).__name__} (Kết nối tới AI bị gián đoạn hoặc quá thời gian chờ)"
-        )
         print(f"[STREAM_RAG_ERROR] {type(exc).__name__}: {exc!r}")
+        if settings.is_development:
+            err_detail = (
+                str(exc).strip()
+                or f"{type(exc).__name__} (Kết nối tới AI bị gián đoạn hoặc quá thời gian chờ)"
+            )
+        else:
+            err_detail = "Hệ thống AI đang bận hoặc tạm gián đoạn. Vui lòng thử lại sau."
         yield f"data: {json.dumps({'type': 'error', 'error': err_detail}, ensure_ascii=False)}\n\n"

@@ -86,19 +86,26 @@ async def list_conversations(
     result = await db.execute(stmt)
     sessions = result.scalars().all()
 
+    # Batch-fetch latest message preview for all returned sessions in 1 query (eliminates N+1 loop)
+    last_preview_by_session: dict[uuid.UUID, str] = {}
+    session_ids = [s.id for s in sessions]
+    if session_ids:
+        last_msg_stmt = (
+            select(ChatMessageRecord.session_id, ChatMessageRecord.content)
+            .where(ChatMessageRecord.session_id.in_(session_ids))
+            .distinct(ChatMessageRecord.session_id)
+            .order_by(ChatMessageRecord.session_id, desc(ChatMessageRecord.created_at))
+        )
+        last_msg_rows = (await db.execute(last_msg_stmt)).all()
+        for sid, content in last_msg_rows:
+            if content:
+                last_preview_by_session[sid] = (
+                    content[:117] + "..." if len(content) > 120 else content
+                )
+
     response: list[ConversationSessionResponse] = []
     for s in sessions:
-        # Get preview of last user or assistant message if available
-        last_msg_stmt = (
-            select(ChatMessageRecord.content)
-            .where(ChatMessageRecord.session_id == s.id)
-            .order_by(desc(ChatMessageRecord.created_at))
-            .limit(1)
-        )
-        last_msg_res = await db.execute(last_msg_stmt)
-        last_preview = last_msg_res.scalar_one_or_none()
-        if last_preview and len(last_preview) > 120:
-            last_preview = last_preview[:117] + "..."
+        last_preview = last_preview_by_session.get(s.id)
 
         response.append(
             ConversationSessionResponse(

@@ -11,16 +11,21 @@
   if (window.__AI_AGENT_WIDGET_LOADED__) return;
   window.__AI_AGENT_WIDGET_LOADED__ = true;
 
+  // Capture currentScript synchronously BEFORE DOMContentLoaded (defer scripts have currentScript=null later)
+  const initialScript = document.currentScript || null;
+
   function initWidget() {
     // 1. Detect configuration from the current script tag
     const currentScript =
+      initialScript ||
       document.currentScript ||
       document.querySelector("script[data-service]") ||
       document.querySelector("script[src*='widget.js']");
 
-    const serviceCode = currentScript ? currentScript.getAttribute("data-service") || "s0257" : "s0257";
+    const serviceCode = (currentScript ? currentScript.getAttribute("data-service") || "s0257" : "s0257").trim();
+    const encodedServiceCode = encodeURIComponent(serviceCode);
 
-    // Compute API base URL
+    // Compute API base URL (strip trailing slashes)
     let apiBase = currentScript ? currentScript.getAttribute("data-api") : null;
     if (!apiBase && currentScript && currentScript.src) {
       try {
@@ -31,6 +36,7 @@
       }
     }
     if (!apiBase) apiBase = "http://localhost:8000";
+    apiBase = String(apiBase).replace(/\/+$/, "");
 
     // 2. Inject CSS Styles
     const styleEl = document.createElement("style");
@@ -552,10 +558,57 @@
     btn.addEventListener("click", () => toggleChat());
     closeBtn.addEventListener("click", () => toggleChat(false));
 
+    // Track session epoch & active SSE AbortController so identify()/logout()/reset cancel stale work
+    let sessionEpoch = 0;
+    let activeStreamAbort = null;
+
+    function abortInFlightStream() {
+      if (activeStreamAbort) {
+        try { activeStreamAbort.abort(); } catch (_e) { /* ignore */ }
+        activeStreamAbort = null;
+      }
+    }
+
+    async function fetchWithIdentityRefresh(url, init) {
+      const makeHeaders = () => {
+        const h = Object.assign({}, (init && init.headers) || {});
+        if (identityToken) h["X-Syragent-Identity"] = identityToken;
+        else delete h["X-Syragent-Identity"];
+        return h;
+      };
+      let res = await fetch(url, Object.assign({}, init || {}, { headers: makeHeaders() }));
+      if (res.status === 401 && identityToken) {
+        const errBody = await res.clone().json().catch(() => ({}));
+        const code = errBody && errBody.detail && errBody.detail.code;
+        if (code === "identity_expired" || code === "identity_invalid") {
+          let refreshed = "";
+          if (window.SyragentWidget && typeof window.SyragentWidget.onTokenExpired === "function") {
+            try {
+              const t = await window.SyragentWidget.onTokenExpired();
+              refreshed = String((t && (t.identity_token || t.token)) || t || "").trim();
+            } catch (_e) {
+              refreshed = "";
+            }
+          }
+          if (refreshed) {
+            identityToken = refreshed;
+            try { sessionStorage.setItem(IDENTITY_KEY, refreshed); } catch (_e) { /* ignore */ }
+            res = await fetch(url, Object.assign({}, init || {}, { headers: makeHeaders() }));
+          } else {
+            // Clear stale/expired token so subsequent requests don't stay permanently stuck on 401
+            identityToken = "";
+            try { sessionStorage.removeItem(IDENTITY_KEY); } catch (_e) { /* ignore */ }
+          }
+        }
+      }
+      return res;
+    }
+
     // Start a brand-new conversation session without deleting old transcript in Admin DB
     if (resetBtn) {
       resetBtn.addEventListener("click", () => {
-        if (isSending) return;
+        sessionEpoch += 1;
+        abortInFlightStream();
         if (!identityToken) {
           visitorId = generateVisitorId();
           try {
@@ -572,17 +625,15 @@
 
     // Restore conversation history when returning (or after identify())
     async function loadChatHistory() {
+      const reqEpoch = sessionEpoch;
       try {
-        const histHeaders = {};
-        if (identityToken) {
-          histHeaders["X-Syragent-Identity"] = identityToken;
-        }
-        const res = await fetch(
-          `${apiBase}/api/v1/chat/${serviceCode}/history?visitor_id=${encodeURIComponent(visitorId)}`,
-          { headers: histHeaders }
+        const res = await fetchWithIdentityRefresh(
+          `${apiBase}/api/v1/chat/${encodedServiceCode}/history?visitor_id=${encodeURIComponent(visitorId)}`,
+          { method: "GET" }
         );
-        if (!res.ok) return;
+        if (!res.ok || reqEpoch !== sessionEpoch) return;
         const data = await res.json();
+        if (reqEpoch !== sessionEpoch) return;
         clearChatMessages();
         if (data && data.messages && data.messages.length > 0) {
           data.messages.forEach((msg) => {
@@ -598,6 +649,8 @@
     // Public Enterprise JS SDK: window.SyragentWidget.identify() & logout()
     window.SyragentWidget = {
       identify: async function (opts) {
+        sessionEpoch += 1;
+        abortInFlightStream();
         const token = typeof opts === "string" ? opts : (opts && (opts.identity_token || opts.token)) || "";
         identityToken = String(token).trim();
         try {
@@ -613,6 +666,8 @@
         await loadChatHistory();
       },
       logout: function () {
+        sessionEpoch += 1;
+        abortInFlightStream();
         identityToken = "";
         try {
           sessionStorage.removeItem(IDENTITY_KEY);
@@ -639,7 +694,7 @@
     // Dynamic customization loader from Server
     async function loadWidgetConfig() {
       try {
-        const res = await fetch(`${apiBase}/api/v1/chat/${serviceCode}/config`);
+        const res = await fetch(`${apiBase}/api/v1/chat/${encodedServiceCode}/config`);
         if (!res.ok) return;
         const data = await res.json();
         const cfg = data.widget_config || {};
@@ -774,15 +829,11 @@
         currentFeedback = nextVal;
         syncButtons();
         try {
-          const fbHeaders = { "Content-Type": "application/json" };
-          if (identityToken) {
-            fbHeaders["X-Syragent-Identity"] = identityToken;
-          }
-          const res = await fetch(
-            `${apiBase}/api/v1/chat/${serviceCode}/messages/${encodeURIComponent(messageId)}/feedback`,
+          const res = await fetchWithIdentityRefresh(
+            `${apiBase}/api/v1/chat/${encodedServiceCode}/messages/${encodeURIComponent(messageId)}/feedback`,
             {
               method: "POST",
-              headers: fbHeaders,
+              headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ visitor_id: visitorId, feedback: nextVal }),
             }
           );
@@ -869,55 +920,37 @@
         msgs.scrollTop = msgs.scrollHeight;
       }
 
+      const sendEpoch = sessionEpoch;
+      const streamAbort = new AbortController();
+      activeStreamAbort = streamAbort;
+
       try {
         const reqHeaders = {
           "Content-Type": "application/json",
         };
-        if (identityToken) {
-          reqHeaders["X-Syragent-Identity"] = identityToken;
-        }
-        try {
-          const jwtToken = localStorage.getItem("ai_agent_jwt_token");
-          if (jwtToken) {
-            reqHeaders["Authorization"] = `Bearer ${jwtToken}`;
+        // Only attach Syragent dashboard JWT for the platform's own support widget (never leak to 3rd-party services)
+        if (serviceCode === "syragent-agent") {
+          try {
+            const jwtToken = localStorage.getItem("ai_agent_jwt_token");
+            if (jwtToken) {
+              reqHeaders["Authorization"] = `Bearer ${jwtToken}`;
+            }
+          } catch (_e) {
+            // Ignore localStorage access errors in restricted iframes
           }
-        } catch (_e) {
-          // Ignore localStorage access errors in restricted iframes
         }
 
-        const doFetch = () => {
-          const h = Object.assign({}, reqHeaders);
-          if (identityToken) h["X-Syragent-Identity"] = identityToken;
-          else delete h["X-Syragent-Identity"];
-          return fetch(`${apiBase}/api/v1/chat/${serviceCode}/stream`, {
+        const res = await fetchWithIdentityRefresh(
+          `${apiBase}/api/v1/chat/${encodedServiceCode}/stream`,
+          {
             method: "POST",
-            headers: h,
+            headers: reqHeaders,
             body: JSON.stringify({ question: question, visitor_id: visitorId }),
-          });
-        };
-        let res = await doFetch();
-
-        // Token expired/invalid: ask the host app for a fresh token once, then retry.
-        if (res.status === 401 && identityToken) {
-          const errBody = await res.clone().json().catch(() => ({}));
-          const code = errBody && errBody.detail && errBody.detail.code;
-          if (code === "identity_expired" || code === "identity_invalid") {
-            let refreshed = "";
-            if (typeof window.SyragentWidget.onTokenExpired === "function") {
-              try {
-                const t = await window.SyragentWidget.onTokenExpired();
-                refreshed = String((t && (t.identity_token || t.token)) || t || "").trim();
-              } catch (_e) {
-                refreshed = "";
-              }
-            }
-            if (refreshed) {
-              identityToken = refreshed;
-              try { sessionStorage.setItem(IDENTITY_KEY, refreshed); } catch (_e) { /* ignore */ }
-              res = await doFetch();
-            }
+            signal: streamAbort.signal,
           }
-        }
+        );
+
+        if (sendEpoch !== sessionEpoch) return;
 
         if (!res.ok) {
           hideTyping();
@@ -946,57 +979,69 @@
         const decoder = new TextDecoder("utf-8");
         let buffer = "";
 
+        const processLine = (line) => {
+          const trimmed = line.trim();
+          if (!trimmed || !trimmed.startsWith("data: ")) return;
+          const jsonStr = trimmed.slice(6).trim();
+          if (!jsonStr) return;
+
+          try {
+            const event = JSON.parse(jsonStr);
+            if (event.type === "sources") {
+              sourcesList = event.sources || [];
+            } else if (event.type === "status") {
+              showTyping(event.message || "Đang phân tích & tra cứu công cụ...");
+            } else if (event.type === "token") {
+              if (!hasReceivedFirstToken) {
+                hasReceivedFirstToken = true;
+                hideTyping();
+              }
+              botText += event.token;
+              renderBotContent();
+            } else if (event.type === "done") {
+              hideTyping();
+              if (event.message_id) {
+                completedMessageId = event.message_id;
+              }
+              if (botText.trim()) {
+                renderBotContent();
+              }
+            } else if (event.type === "error") {
+              hideTyping();
+              botText += `\n⚠️ [Lỗi]: ${event.error || "Không nhận được phản hồi từ AI."}`;
+              renderBotContent();
+            }
+          } catch (err) {
+            console.error("SSE parse error:", err);
+          }
+        };
+
         while (true) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (sendEpoch !== sessionEpoch) return;
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              buffer.split("\n").forEach(processLine);
+            }
+            break;
+          }
 
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop(); // Keep uncompleted line in buffer
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith("data: ")) continue;
-            const jsonStr = trimmed.slice(6).trim();
-            if (!jsonStr) continue;
-
-            try {
-              const event = JSON.parse(jsonStr);
-              if (event.type === "sources") {
-                sourcesList = event.sources || [];
-              } else if (event.type === "status") {
-                showTyping(event.message || "Đang phân tích & tra cứu công cụ...");
-              } else if (event.type === "token") {
-                if (!hasReceivedFirstToken) {
-                  hasReceivedFirstToken = true;
-                  hideTyping();
-                }
-                botText += event.token;
-                renderBotContent();
-              } else if (event.type === "done") {
-                hideTyping();
-                if (event.message_id) {
-                  completedMessageId = event.message_id;
-                }
-                if (botText.trim()) {
-                  renderBotContent();
-                }
-              } else if (event.type === "error") {
-                hideTyping();
-                botText += `\n⚠️ [Lỗi]: ${event.error || "Không nhận được phản hồi từ AI."}`;
-                renderBotContent();
-              }
-            } catch (err) {
-              console.error("SSE parse error:", err);
-            }
-          }
+          lines.forEach(processLine);
         }
 
         hideTyping();
-        if (!botText && !hasReceivedFirstToken) {
+        if (!botText && !hasReceivedFirstToken && sendEpoch === sessionEpoch) {
           appendMessage("Xin lỗi, hiện tại không nhận được phản hồi từ AI.", false);
         }
       } catch (err) {
+        if (err && err.name === "AbortError") {
+          hideTyping();
+          return;
+        }
         hideTyping();
         if (botMsgEl && !botText) {
           botMsgEl.remove();
@@ -1004,6 +1049,9 @@
         console.error("AI Widget Connection Error:", err);
         appendMessage(`⚠️ Có sự cố kết nối tới máy chủ AI Agent (${apiBase}). Vui lòng kiểm tra lại kết nối mạng hoặc đảm bảo backend đang chạy!`, false);
       } finally {
+        if (activeStreamAbort === streamAbort) {
+          activeStreamAbort = null;
+        }
         isSending = false;
         if (submitBtn) submitBtn.disabled = false;
         input.focus();

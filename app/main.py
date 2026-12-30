@@ -32,7 +32,6 @@ async def lifespan(app: FastAPI):
     Shutdown: Dispose the connection pool cleanly.
     """
     print(f"[STARTUP] Starting {settings.APP_NAME} ({settings.APP_ENV})")
-    print(f"[DATABASE] Connected: {settings.DATABASE_URL[:40]}...")
     yield
     # Shutdown — close all pooled connections
     await engine.dispose()
@@ -155,12 +154,13 @@ from fastapi.responses import JSONResponse
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    """Ensure unhandled exceptions return a JSON body and maintain CORS headers."""
+    """Ensure unhandled exceptions return a JSON body without leaking internal errors in production."""
     import traceback
     traceback.print_exc()
+    detail = f"Database / Server Error: {str(exc)}" if settings.is_development else "Internal Server Error"
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Database / Server Error: {str(exc)}"},
+        content={"detail": detail},
     )
 
 

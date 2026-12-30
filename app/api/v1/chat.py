@@ -107,7 +107,15 @@ chat_rate_limiter = SlidingWindowRateLimiter()
 
 
 def _get_client_ip(request: Request) -> str:
-    return request.client.host if request and request.client and request.client.host else "unknown"
+    if request:
+        xff = request.headers.get("x-forwarded-for") or request.headers.get("X-Forwarded-For")
+        if xff:
+            first_ip = xff.split(",")[0].strip()
+            if first_ip:
+                return first_ip
+        if request.client and request.client.host:
+            return request.client.host
+    return "unknown"
 
 
 def _enforce_chat_rate_limit(request: Request, service_code: str) -> None:
@@ -128,11 +136,12 @@ def _enforce_chat_rate_limit(request: Request, service_code: str) -> None:
 async def _build_authenticated_user_context(
     authorization: str | None,
     db: AsyncSession,
+    target_service: Service | None = None,
 ) -> str:
     """
     If the widget visitor is logged into the Syragent dashboard and passes a valid
-    Bearer JWT token, resolve their User, Company, and owned Services so the AI Agent
-    automatically knows who they are and which service_codes belong to them.
+    Bearer JWT token, resolve their User, Company, and owned Services ONLY when
+    interacting with their own company's service or the platform support bot (`syragent-agent`).
     """
     if not authorization or not authorization.lower().startswith("bearer "):
         return ""
@@ -156,8 +165,15 @@ async def _build_authenticated_user_context(
         if not user or not user.is_active:
             return ""
         token_tv = payload.get("tv")
-        if token_tv is not None and int(token_tv) != int(user.token_version):
+        if token_tv is None or int(token_tv) != int(user.token_version):
             return ""
+
+        # Prevent cross-tenant admin context leakage into another tenant's chat prompt
+        if target_service is not None:
+            is_own_company = user.company_id == target_service.company_id
+            is_platform_support = (target_service.code or "").strip().lower() == "syragent-agent"
+            if not is_own_company and not is_platform_support:
+                return ""
 
         comp_res = await db.execute(select(Company).where(Company.id == user.company_id))
         company = comp_res.scalar_one_or_none()
@@ -211,23 +227,31 @@ def _verify_origin_whitelist(
         # If neither Origin nor Referer is provided in production, reject
         return False
 
-    caller_netloc = urlparse(caller_header).netloc.lower()
-    allowed_netloc = urlparse(allowed_service_url).netloc.lower()
+    caller_parsed = urlparse(caller_header)
+    allowed_parsed = urlparse(allowed_service_url)
+
+    # Reject crafted URLs with userinfo (e.g. https://allowed.com:443@evil.com)
+    if caller_parsed.username is not None or caller_parsed.password is not None:
+        return False
+
+    caller_host = (caller_parsed.hostname or "").strip().lower().rstrip(".")
+    allowed_host = (allowed_parsed.hostname or "").strip().lower().rstrip(".")
+    if not caller_host or not allowed_host:
+        return False
 
     # In development, allow requests from localhost / 127.0.0.1 on any port (e.g. 5500, 8000, 3000)
-    if settings.is_development:
-        caller_host = caller_netloc.split(":")[0]
-        if caller_host in ("localhost", "127.0.0.1"):
-            return True
-
-    # Allow exact match or port differences in development (e.g. localhost:3000)
-    if caller_netloc == allowed_netloc:
+    if settings.is_development and caller_host in ("localhost", "127.0.0.1"):
         return True
 
-    # Strip port numbers for comparison (e.g., mysite.com:443 -> mysite.com)
-    caller_host = caller_netloc.split(":")[0]
-    allowed_host = allowed_netloc.split(":")[0]
-    return caller_host == allowed_host
+    if caller_host != allowed_host:
+        return False
+
+    # In production, enforce scheme match (prevent http:// downgrade when https:// is whitelisted)
+    if not settings.is_development and allowed_parsed.scheme and caller_parsed.scheme:
+        if caller_parsed.scheme.lower() != allowed_parsed.scheme.lower():
+            return False
+
+    return True
 
 
 _WIDGET_SEEN_THROTTLE_SECONDS = 600
@@ -399,7 +423,7 @@ async def chat_with_service_agent(
         )
 
     # 4. Run RAG Pipeline (with automatic Syragent dashboard or verified enterprise user context)
-    user_ctx = await _build_authenticated_user_context(authorization, db)
+    user_ctx = await _build_authenticated_user_context(authorization, db, target_service=service)
     verified_ctx = format_verified_user_runtime_context(verified_user) if verified_user else ""
     ctx_parts = [p for p in (user_ctx, verified_ctx) if p]
     combined_ctx = "\n\n".join(ctx_parts) if ctx_parts else None
@@ -430,7 +454,11 @@ async def chat_with_service_agent(
             traces=None,
         )
 
-    return RAGQueryResponse(answer=answer, sources=sources, traces=traces)
+    return RAGQueryResponse(
+        answer=answer,
+        sources=sources,
+        traces=traces if settings.is_development else None,
+    )
 
 
 @router.post(
@@ -538,7 +566,12 @@ async def chat_stream_with_service_agent(
     ]
     if verified_user is None:
         session_filters.append(ConversationSession.external_user_id.is_(None))
-    session_stmt = select(ConversationSession).where(*session_filters)
+    session_stmt = (
+        select(ConversationSession)
+        .where(*session_filters)
+        .order_by(ConversationSession.last_active_at.desc())
+        .limit(1)
+    )
     session_res = await db.execute(session_stmt)
     session = session_res.scalar_one_or_none()
 
@@ -632,7 +665,7 @@ async def chat_stream_with_service_agent(
             return str(assistant_record.id)
 
     # 5. Stream RAG Pipeline (with automatic dashboard user context, verified enterprise user & summary)
-    user_ctx = await _build_authenticated_user_context(authorization, db)
+    user_ctx = await _build_authenticated_user_context(authorization, db, target_service=service)
     verified_ctx = format_verified_user_runtime_context(verified_user) if verified_user else ""
     runtime_ctx_parts = [p for p in (user_ctx, verified_ctx, earlier_summary) if p]
     combined_runtime_ctx = "\n\n".join(runtime_ctx_parts) if runtime_ctx_parts else None
@@ -715,6 +748,8 @@ async def get_visitor_chat_history(
         select(ConversationSession)
         .options(selectinload(ConversationSession.messages))
         .where(*hist_filters)
+        .order_by(ConversationSession.last_active_at.desc())
+        .limit(1)
     )
     session_res = await db.execute(session_stmt)
     session = session_res.scalar_one_or_none()

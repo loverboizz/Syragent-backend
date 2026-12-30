@@ -9,11 +9,12 @@ Handles:
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.v1.chat import SlidingWindowRateLimiter, _get_client_ip
 from app.core.database import get_db
 from app.core.deps import get_current_active_user
 from app.core.permissions import ServiceScopeMode
@@ -29,6 +30,11 @@ from app.schemas.user import (
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
+_login_rate_limiter = SlidingWindowRateLimiter(max_requests=15, window_seconds=60)
+_register_rate_limiter = SlidingWindowRateLimiter(max_requests=5, window_seconds=60)
+# Dummy bcrypt hash used to equalize response time when login email does not exist (anti-enumeration)
+_DUMMY_BCRYPT_HASH = hash_password("syragent-dummy-timing-guard-password")
+
 
 @router.post(
     "/register",
@@ -38,19 +44,32 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 )
 async def register(
     payload: UserRegisterRequest,
+    request: Request,
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
     Bootstrap a new Company with its initial Super Admin account:
-      - Ensures company name is unique
-      - Ensures user email is unique
+      - Rate-limited per IP
+      - Normalizes email to lowercase
+      - Ensures company name & email are unique
       - Hashes password using bcrypt
       - Creates Company and User atomically
       - Returns JWT access token + UserResponse
     """
-    # 1. Check if email already registered
+    allowed, retry_after = _register_rate_limiter.is_allowed(_get_client_ip(request))
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Quá nhiều yêu cầu đăng ký. Vui lòng thử lại sau {retry_after} giây.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    normalized_email = str(payload.email).strip().lower()
+    normalized_company = payload.company_name.strip()
+
+    # 1. Check if email already registered (case-insensitive)
     email_check = await db.execute(
-        select(User).where(User.email == payload.email)
+        select(User).where(func.lower(User.email) == normalized_email)
     )
     if email_check.scalar_one_or_none():
         raise HTTPException(
@@ -60,7 +79,7 @@ async def register(
 
     # 2. Check if company name already registered
     company_check = await db.execute(
-        select(Company).where(Company.name == payload.company_name)
+        select(Company).where(Company.name == normalized_company)
     )
     if company_check.scalar_one_or_none():
         raise HTTPException(
@@ -69,7 +88,7 @@ async def register(
         )
 
     # 3. Create Company
-    company = Company(name=payload.company_name)
+    company = Company(name=normalized_company)
     db.add(company)
     await db.flush()  # Generates company.id
 
@@ -77,7 +96,7 @@ async def register(
     user = User(
         company_id=company.id,
         full_name=(payload.full_name or "").strip() or None,
-        email=payload.email,
+        email=normalized_email,
         hashed_password=hash_password(payload.password),
         role=UserRole.SUPER_ADMIN,
         is_active=True,
@@ -106,25 +125,42 @@ async def register(
 )
 async def login(
     payload: UserLoginRequest,
+    request: Request,
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
     Authenticate user credentials:
-      - Validates email & password
+      - Rate-limited per IP
+      - Case-insensitive email lookup + timing-equalized bcrypt verification
       - Checks if user account is active
       - Issues new JWT access token + UserResponse with effective permissions
     """
+    allowed, retry_after = _login_rate_limiter.is_allowed(_get_client_ip(request))
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Quá nhiều lần đăng nhập thất bại. Vui lòng thử lại sau {retry_after} giây.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    normalized_email = str(payload.email).strip().lower()
     result = await db.execute(
         select(User)
         .options(
             selectinload(User.user_permissions),
             selectinload(User.service_scopes),
         )
-        .where(User.email == payload.email)
+        .where(func.lower(User.email) == normalized_email)
     )
     user = result.scalar_one_or_none()
 
-    if not user or not verify_password(payload.password, user.hashed_password):
+    if not user:
+        verify_password(payload.password, _DUMMY_BCRYPT_HASH)
+        password_ok = False
+    else:
+        password_ok = verify_password(payload.password, user.hashed_password)
+
+    if not user or not password_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password.",

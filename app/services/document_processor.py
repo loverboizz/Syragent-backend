@@ -77,56 +77,55 @@ def extract_text_from_docx(file_bytes: bytes) -> str:
     return clean_text("\n\n".join(parts))
 
 
+MAX_EXCEL_ROWS_PER_SHEET = 10_000
+
+
 def extract_text_from_excel(file_bytes: bytes) -> str:
     """
     Extract structured tabular data from an Excel spreadsheet (.xlsx, .xlsm).
-    Extracts evaluated formula values across all sheets and formats into Markdown tables.
+    Streams rows with a strict row cap and always closes the workbook.
     """
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
     sheets_text: list[str] = []
+    try:
+        for sheet_name in wb.sheetnames:
+            sheet = wb[sheet_name]
+            non_empty_rows = []
+            for row_idx, row in enumerate(sheet.iter_rows(values_only=True)):
+                if row_idx >= MAX_EXCEL_ROWS_PER_SHEET:
+                    break
+                if any(cell is not None and str(cell).strip() != "" for cell in row):
+                    cleaned_row = [
+                        str(cell).strip().replace("\n", " ") if cell is not None else ""
+                        for cell in row
+                    ]
+                    while cleaned_row and cleaned_row[-1] == "":
+                        cleaned_row.pop()
+                    if cleaned_row:
+                        non_empty_rows.append(cleaned_row)
 
-    for sheet_name in wb.sheetnames:
-        sheet = wb[sheet_name]
-        rows = list(sheet.iter_rows(values_only=True))
-        if not rows:
-            continue
+            if not non_empty_rows:
+                continue
 
-        non_empty_rows = []
-        for row in rows:
-            if any(cell is not None and str(cell).strip() != "" for cell in row):
-                cleaned_row = [
-                    str(cell).strip().replace("\n", " ") if cell is not None else ""
-                    for cell in row
-                ]
-                # Trim trailing blank cells
-                while cleaned_row and cleaned_row[-1] == "":
-                    cleaned_row.pop()
-                if cleaned_row:
-                    non_empty_rows.append(cleaned_row)
+            sheet_section = [f"### Bảng Dữ Liệu: {sheet_name}"]
+            max_cols = max(len(r) for r in non_empty_rows)
+            if max_cols > 0:
+                headers = list(non_empty_rows[0])
+                while len(headers) < max_cols:
+                    headers.append(f"Cột {len(headers) + 1}")
+                sheet_section.append("| " + " | ".join(headers) + " |")
+                sheet_section.append("| " + " | ".join(["---"] * max_cols) + " |")
 
-        if not non_empty_rows:
-            continue
+                for row in non_empty_rows[1:]:
+                    row_extended = list(row)
+                    while len(row_extended) < max_cols:
+                        row_extended.append("")
+                    sheet_section.append("| " + " | ".join(row_extended) + " |")
 
-        sheet_section = [f"### Bảng Dữ Liệu: {sheet_name}"]
+            sheets_text.append("\n".join(sheet_section))
+    finally:
+        wb.close()
 
-        # Format rows into clean markdown table
-        max_cols = max(len(r) for r in non_empty_rows)
-        if max_cols > 0:
-            headers = list(non_empty_rows[0])
-            while len(headers) < max_cols:
-                headers.append(f"Cột {len(headers) + 1}")
-            sheet_section.append("| " + " | ".join(headers) + " |")
-            sheet_section.append("| " + " | ".join(["---"] * max_cols) + " |")
-
-            for row in non_empty_rows[1:]:
-                row_extended = list(row)
-                while len(row_extended) < max_cols:
-                    row_extended.append("")
-                sheet_section.append("| " + " | ".join(row_extended) + " |")
-
-        sheets_text.append("\n".join(sheet_section))
-
-    wb.close()
     return clean_text("\n\n".join(sheets_text))
 
 
@@ -144,30 +143,36 @@ def extract_text_from_file(filename: str, content: bytes) -> str:
     """
     Extract clean text based on file extension:
       - .pdf: PDF extraction
-      - .docx, .doc: Microsoft Word extraction (paragraphs & tables)
-      - .xlsx, .xlsm, .xls: Microsoft Excel extraction (all sheets & tabular format)
+      - .docx: Microsoft Word OOXML extraction (paragraphs & tables)
+      - .xlsx, .xlsm: Microsoft Excel OOXML extraction (all sheets & tabular format)
       - .html, .htm: HTML clean text extraction (strip scripts/tags)
       - .txt, .md, .markdown, .csv, .json: Plain text / UTF-8
     """
-    ext = filename.lower().split(".")[-1] if "." in filename else ""
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    if ext in ("doc", "xls"):
+        raise ValueError(
+            f"Định dạng cũ '.{ext}' không được hỗ trợ. Vui lòng chuyển sang '.{ext}x' rồi tải lên lại."
+        )
+
+    binary_exts = {"pdf", "docx", "xlsx", "xlsm"}
     try:
         if ext == "pdf":
             return extract_text_from_pdf(content)
-        elif ext in ["docx", "doc"]:
+        elif ext == "docx":
             return extract_text_from_docx(content)
-        elif ext in ["xlsx", "xlsm", "xls"]:
+        elif ext in ("xlsx", "xlsm"):
             return extract_text_from_excel(content)
-        elif ext in ["html", "htm"]:
+        elif ext in ("html", "htm"):
             return extract_text_from_html(content)
-        elif ext in ["txt", "md", "markdown", "csv", "json"]:
+        elif ext in ("txt", "md", "markdown", "csv", "json"):
             return clean_text(content.decode("utf-8", errors="replace"))
         else:
-            return clean_text(content.decode("utf-8", errors="replace"))
+            raise ValueError(f"Định dạng file '.{ext or 'unknown'}' không được hỗ trợ.")
+    except ValueError:
+        raise
     except Exception as e:
-        # Fallback to UTF-8 decoded text if binary extraction fails
-        text = content.decode("utf-8", errors="ignore").strip()
-        if text:
-            return clean_text(text)
+        if ext in binary_exts:
+            raise ValueError(f"Không thể đọc nội dung tệp '{filename}' (tệp lỗi hoặc không đúng định dạng .{ext}): {str(e)}")
         raise ValueError(f"Không thể trích xuất nội dung từ file '{filename}': {str(e)}")
 
 

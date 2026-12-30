@@ -26,10 +26,14 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "models/gemini-3.6-flash": (0.15, 0.60),
     "gemini-3.6-flash": (0.15, 0.60),
     "google/gemini-3.6-flash": (0.15, 0.60),
+    "models/gemini-2.5-flash": (0.15, 0.60),
+    "gemini-2.5-flash": (0.15, 0.60),
     "google/gemini-2.5-flash": (0.15, 0.60),
     "models/gemini-3.1-pro-preview": (1.25, 5.00),
     "gemini-3.1-pro-preview": (1.25, 5.00),
     "google/gemini-3.1-pro-preview": (1.25, 5.00),
+    "models/gemini-2.5-pro": (1.25, 5.00),
+    "gemini-2.5-pro": (1.25, 5.00),
     "google/gemini-2.5-pro": (1.25, 5.00),
     # OpenAI
     "gpt-4o-mini": (0.15, 0.60),
@@ -38,9 +42,10 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "openai/gpt-4o": (2.50, 10.00),
     # Anthropic
     "claude-3-5-sonnet-latest": (3.00, 15.00),
-    "anthropic/claude-sonnet-5.5": (3.00, 15.00),
     "anthropic/claude-3.5-sonnet": (3.00, 15.00),
+    "anthropic/claude-sonnet-5.5": (3.00, 15.00),
     "claude-3-5-haiku-latest": (0.80, 4.00),
+    "anthropic/claude-3.5-haiku": (0.80, 4.00),
     "anthropic/claude-haiku-5.5": (0.80, 4.00),
     # DeepSeek
     "deepseek-chat": (0.14, 0.28),

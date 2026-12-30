@@ -318,7 +318,7 @@ async def verify_service_identity_token(
 )
 async def get_service_llm_health(
     service_id: uuid.UUID,
-    current_user: Annotated[User, Depends(require_permissions(PermissionCode.SERVICE_UPDATE))],
+    current_user: Annotated[User, Depends(require_permissions(PermissionCode.AGENT_READ))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     from app.services.rag_service import get_llm_runtime_health

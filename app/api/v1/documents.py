@@ -470,6 +470,18 @@ async def upload_documents(
             detail="No files were provided for upload.",
         )
 
+    MAX_FILES_PER_BATCH = 10
+    MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024  # 10 MB per file
+    ALLOWED_UPLOAD_EXTENSIONS = {"pdf", "docx", "xlsx", "xlsm", "html", "htm", "txt", "md", "markdown", "csv", "json"}
+
+    if len(target_files) > MAX_FILES_PER_BATCH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Tối đa {MAX_FILES_PER_BATCH} tệp cho mỗi lần tải lên.",
+        )
+
+    import asyncio as _asyncio
+
     files_processed: list[FileIngestResult] = []
     all_chunks_to_embed: list[str] = []
     chunk_metadata: list[tuple[str, int]] = []  # (filename, chunk_index)
@@ -477,8 +489,29 @@ async def upload_documents(
 
     for upload_file in target_files:
         fname = upload_file.filename or "unknown"
+        ext = fname.lower().rsplit(".", 1)[-1] if "." in fname else ""
+        if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+            files_processed.append(
+                FileIngestResult(
+                    filename=fname,
+                    chunks_created=0,
+                    status="error",
+                    error=f"Định dạng '.{ext or 'unknown'}' không được hỗ trợ. Chỉ chấp nhận: {', '.join(sorted(ALLOWED_UPLOAD_EXTENSIONS))}.",
+                )
+            )
+            continue
         try:
-            content = await upload_file.read()
+            content = await upload_file.read(MAX_UPLOAD_FILE_BYTES + 1)
+            if len(content) > MAX_UPLOAD_FILE_BYTES:
+                files_processed.append(
+                    FileIngestResult(
+                        filename=fname,
+                        chunks_created=0,
+                        status="error",
+                        error="Tệp vượt quá giới hạn dung lượng 10MB.",
+                    )
+                )
+                continue
             if not content:
                 files_processed.append(
                     FileIngestResult(
@@ -490,7 +523,7 @@ async def upload_documents(
                 )
                 continue
 
-            raw_text = extract_text_from_file(fname, content)
+            raw_text = await _asyncio.to_thread(extract_text_from_file, fname, content)
             if not raw_text:
                 files_processed.append(
                     FileIngestResult(
@@ -502,7 +535,7 @@ async def upload_documents(
                 )
                 continue
 
-            chunks = split_text(raw_text)
+            chunks = await _asyncio.to_thread(split_text, raw_text)
             if not chunks:
                 files_processed.append(
                     FileIngestResult(

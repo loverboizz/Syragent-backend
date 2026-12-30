@@ -14,7 +14,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -200,9 +200,10 @@ async def create_sub_admin(
     Create a new Sub-Admin user within the caller's company and directly assign
     granular permissions and service scope in a single atomic transaction.
     """
-    # 1. Check if email already exists globally
+    normalized_email = str(payload.email).strip().lower()
+    # 1. Check if email already exists globally (case-insensitive)
     email_check = await db.execute(
-        select(User).where(User.email == payload.email)
+        select(User).where(func.lower(User.email) == normalized_email)
     )
     if email_check.scalar_one_or_none():
         raise HTTPException(
@@ -226,7 +227,7 @@ async def create_sub_admin(
     new_user = User(
         company_id=current_admin.company_id,
         full_name=(payload.full_name or "").strip() or None,
-        email=payload.email,
+        email=normalized_email,
         hashed_password=hash_password(payload.password),
         role=UserRole.SUB_ADMIN,
         is_active=True,
