@@ -151,6 +151,6 @@ Lỗi 401 trả `detail = { "code": ..., "message": ... }`:
 - `identity_required`: Strict mode nhưng không gửi token.
 
 ## 6. Kiểm tra
-1. Đăng nhập website, mở `/api/syragent-token`, copy chuỗi `eyJ...`.
-2. Dashboard → Lấy mã nhúng → Xác thực User → ô **Kiểm tra token** → phải báo "Token hợp lệ".
-3. Chat thử: tab **Cuộc trò chuyện** hiện tên thật và nhãn "Đã xác thực".
+1. Đăng nhập trên website của bạn và gửi thử 1 tin nhắn qua Chat Widget.
+2. Mở Syragent Dashboard → chọn dịch vụ `__SERVICE_CODE__` → tab **Cuộc trò chuyện**: phiên chat mới phải hiển thị tên/email thật của người dùng và nhãn **"Đã xác thực"**.
+3. Thử đăng xuất trên website: khung chat tự động xóa phiên cũ và không còn thấy lịch sử của tài khoản trước.

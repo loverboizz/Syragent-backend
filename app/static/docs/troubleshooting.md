@@ -7,7 +7,7 @@
 | Không thấy nút chat | Thẻ `<script>` chưa nằm trong layout chung, hoặc sai URL widget | Kiểm tra `__API_BASE__/widget.js` mở được và thẻ có `data-service="__SERVICE_CODE__"` |
 | `Service not found or is currently inactive/paused` | `data-service` sai mã, hoặc dịch vụ đang tắt | So mã với cột "Mã dịch vụ" trên Dashboard, bật lại dịch vụ |
 | `Forbidden: Domain not whitelisted` (403) | Domain website khác whitelist `__SERVICE_URL__` | Sửa Website Whitelist của dịch vụ cho đúng domain |
-| Ô Kiểm tra token báo "không đúng định dạng JWT" | Dán Identity Secret, hoặc dán cả `{"identity_token": "..."}` | Chỉ dán chuỗi `eyJ...` (3 phần, ngăn bởi dấu chấm) |
+| `identity_invalid` báo sai định dạng JWT | Truyền nhầm Identity Secret (`syr_id_...`) hoặc cả object JSON vào `identify()` | Chỉ truyền chuỗi `eyJ...` (3 phần ngăn cách bởi dấu chấm) do backend ký |
 | `identity_invalid` / "Sai chữ ký" | `SYRAGENT_IDENTITY_SECRET` khác secret của dịch vụ, dính `< >`/khoảng trắng, đã xoay khóa, hoặc secret của dịch vụ khác | Copy lại secret đúng dịch vụ, khởi động lại backend sau khi đổi biến môi trường |
 | `identity_expired`, widget báo "Phiên đăng nhập đã hết hạn" | Token quá `exp`, chưa gán `onTokenExpired` | Gán `window.SyragentWidget.onTokenExpired` trả token mới |
 | `identity_required` | Bật Strict mode nhưng khách chưa có token | Gọi `identify()` trước khi chat, hoặc tắt Strict |
