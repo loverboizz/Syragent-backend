@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     # --- Encryption (Fernet symmetric key) ---
     ENCRYPTION_KEY: str  # Required — generate with Fernet.generate_key()
 
+    # --- Syragent Widget Identity Verification (Level 2 — HS256 JWT & HMAC) ---
+    SYRAGENT_IDENTITY_SECRET: str = ""
+
     # --- Platform Managed AI Keys (Syragent Managed Infrastructure) ---
     GOOGLE_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
@@ -48,6 +51,7 @@ class Settings(BaseSettings):
         "DATABASE_URL",
         "SECRET_KEY",
         "ENCRYPTION_KEY",
+        "SYRAGENT_IDENTITY_SECRET",
         "GOOGLE_API_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",

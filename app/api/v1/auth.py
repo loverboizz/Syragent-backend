@@ -5,6 +5,7 @@ Handles:
   - POST /api/v1/auth/register: Register Company + Super Admin
   - POST /api/v1/auth/login: Authenticate user & issue JWT
   - GET  /api/v1/auth/me: Retrieve current authenticated user profile & permissions
+  - GET  /api/v1/auth/syragent-token: Issue HS256 identity_token for Syragent Chat Widget (Level 2)
 """
 
 from typing import Annotated
@@ -15,12 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.v1.chat import SlidingWindowRateLimiter, _get_client_ip
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import get_current_active_user
 from app.core.permissions import ServiceScopeMode
 from app.core.security import create_access_token, hash_password, verify_password
 from app.models.company import Company
 from app.models.user import User, UserRole
+from app.services.identity_service import sign_enterprise_identity_token
 from app.schemas.user import (
     TokenResponse,
     UserLoginRequest,
@@ -193,3 +196,39 @@ async def get_me(
 ):
     """Return the profile, permissions, and service scope for the authenticated user."""
     return UserResponse.from_user(current_user)
+
+
+@router.get(
+    "/syragent-token",
+    summary="Issue signed HS256 identity_token for Syragent Chat Widget (Level 2)",
+)
+async def get_syragent_identity_token(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+):
+    """
+    Sign a short-lived (30m) HS256 JWT for the currently authenticated user using
+    `SYRAGENT_IDENTITY_SECRET` from backend environment variables.
+    `sub` is strictly derived from the server-side authenticated user session.
+    """
+    secret = (settings.SYRAGENT_IDENTITY_SECRET or "").strip()
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SYRAGENT_IDENTITY_SECRET chưa được cấu hình ở biến môi trường backend.",
+        )
+
+    expires_in = 1800
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    token = sign_enterprise_identity_token(
+        secret=secret,
+        user_id=str(current_user.id),
+        email=current_user.email,
+        name=current_user.full_name or current_user.email,
+        role=role_val,
+        metadata={"company_id": str(current_user.company_id)},
+        expires_in_seconds=expires_in,
+    )
+    return {
+        "identity_token": token,
+        "expires_in": expires_in,
+    }

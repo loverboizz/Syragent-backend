@@ -6,23 +6,27 @@ and Support Tickets) without polluting PostgreSQL with tenant business tables.
 """
 
 import random
+import uuid
 from datetime import datetime, timezone
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import require_permissions
-from app.core.permissions import PermissionCode
+from app.core.permissions import PermissionCode, ServiceScopeMode
 from app.models.agent import Agent
 from app.models.agent_tool import AgentTool
 from app.models.company import Company
 from app.models.knowledge_chunk import KnowledgeChunk
 from app.models.service import Service
 from app.models.user import User
+from app.services.identity_service import verify_outbound_tool_signature
 
 router = APIRouter(prefix="/sandbox", tags=["Sandbox ERP (Demo Tools)"])
 
@@ -343,6 +347,130 @@ async def syragent_account_lookup(
         keyword=keyword,
         company_id=current_user.company_id,
     )
+
+
+async def verify_syragent_hmac(request: Request) -> str:
+    """
+    FastAPI dependency verifying outbound Syragent Action Gateway Zero-Trust HMAC headers:
+      - `X-Syragent-Timestamp` (replay window <= 300s)
+      - `X-Syragent-User-Id` (`sub` verified from enterprise JWT)
+      - `X-Syragent-Signature` (`sha256=` + HMAC-SHA256(SYRAGENT_IDENTITY_SECRET, f"{ts}.{uid}." + raw_body))
+    Returns the verified `user_id` string, or raises 401/503.
+    """
+    secret = (settings.SYRAGENT_IDENTITY_SECRET or "").strip()
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SYRAGENT_IDENTITY_SECRET chưa được cấu hình ở biến môi trường backend.",
+        )
+
+    ts = (request.headers.get("X-Syragent-Timestamp") or "").strip()
+    uid = (request.headers.get("X-Syragent-User-Id") or "").strip()
+    sig = (request.headers.get("X-Syragent-Signature") or "").strip()
+
+    if not ts or not uid or not sig:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Thiếu header xác thực Zero-Trust từ Syragent (X-Syragent-Timestamp, X-Syragent-User-Id, X-Syragent-Signature).",
+        )
+
+    raw_body = await request.body()
+    is_valid = verify_outbound_tool_signature(
+        secret=secret,
+        timestamp=ts,
+        user_id=uid,
+        signature=sig,
+        body_bytes=raw_body,
+        max_skew_seconds=300,
+    )
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Chữ ký X-Syragent-Signature không hợp lệ hoặc timestamp đã hết hạn (> 300 giây).",
+        )
+    return uid
+
+
+@router.get(
+    "/syragent/my-account",
+    summary="[Zero-Trust HMAC] Tra cứu tài khoản & danh sách dịch vụ của chính người dùng đã xác thực",
+)
+async def syragent_my_account(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    verified_user_id: Annotated[str, Depends(verify_syragent_hmac)],
+    user_id: str | None = Query(
+        default=None,
+        description="Tùy chọn (vd truyền {{$user_id}}); nếu gửi lên bắt buộc khớp X-Syragent-User-Id (chống IDOR).",
+    ),
+):
+    """
+    Personal Zero-Trust API called by Syragent Action Gateway for `syragent-agent`.
+    Protected by `X-Syragent-Signature` (HMAC-SHA256) + anti-IDOR user_id validation.
+    """
+    if user_id is not None and user_id.strip() != verified_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Không được phép truy cập dữ liệu của người dùng khác (IDOR bị chặn).",
+        )
+
+    try:
+        parsed_uid = uuid.UUID(verified_user_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy người dùng tương ứng với X-Syragent-User-Id.",
+        ) from exc
+
+    user_res = await db.execute(
+        select(User)
+        .options(selectinload(User.service_scopes))
+        .where(User.id == parsed_uid, User.is_active.is_(True))
+    )
+    user = user_res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+
+    comp_res = await db.execute(select(Company).where(Company.id == user.company_id))
+    company = comp_res.scalar_one_or_none()
+
+    svc_stmt = select(Service).where(Service.company_id == user.company_id).order_by(Service.created_at.desc())
+    if user.service_scope_mode == ServiceScopeMode.SELECTED.value:
+        allowed_ids = [scope.service_id for scope in (user.service_scopes or [])]
+        if allowed_ids:
+            svc_stmt = svc_stmt.where(Service.id.in_(allowed_ids))
+        else:
+            svc_stmt = svc_stmt.where(False)
+
+    svc_res = await db.execute(svc_stmt)
+    services = svc_res.scalars().all()
+
+    return {
+        "verified": True,
+        "user": {
+            "id": str(user.id),
+            "full_name": user.full_name,
+            "email": user.email,
+            "role": user.role.value if hasattr(user.role, "value") else str(user.role),
+        },
+        "company": {
+            "id": str(company.id) if company else str(user.company_id),
+            "name": company.name if company else None,
+        },
+        "total_services": len(services),
+        "services": [
+            {
+                "service_code": s.code,
+                "service_name": s.name,
+                "is_active": s.is_active,
+                "service_url": s.service_url,
+                "require_verified_identity": bool(s.require_verified_identity),
+            }
+            for s in services
+        ],
+    }
 
 
 async def _syragent_diagnose_service_impl(
