@@ -10,6 +10,7 @@ Implements:
   6. Real token metering accumulation & execution tracing
 """
 
+import asyncio
 import json
 import time
 import uuid
@@ -17,6 +18,7 @@ from typing import Any
 
 import httpx
 
+from app.core.config import settings
 from app.models.agent_tool import AgentTool
 from app.services.tool_executor import execute_tool
 from app.services.tool_validator import validate_arguments
@@ -263,7 +265,11 @@ async def run_react_agent_gemini(
     elif target_model in ["gemini-1.5-pro", "gemini-2.5-pro", "gemini-pro"]:
         target_model = "gemini-3.1-pro-preview"
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent"
+    gemini_headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
 
     tool_map = {t.name: t for t in tools}
     gemini_tools = format_tools_for_gemini(tools)
@@ -281,6 +287,7 @@ async def run_react_agent_gemini(
         contents.append({"role": "user", "parts": [{"text": query}]})
 
     final_text = ""
+    ended_on_tool_call = False
     loops = 0
     total_prompt_tokens = 0
     total_completion_tokens = 0
@@ -329,7 +336,7 @@ async def run_react_agent_gemini(
         while loops < max_loops:
             loops += 1
             call_start = time.perf_counter()
-            res = await client.post(url, json=_build_payload(include_tools=True))
+            res = await client.post(url, json=_build_payload(include_tools=True), headers=gemini_headers)
             call_latency = round((time.perf_counter() - call_start) * 1000, 2)
 
             if res.status_code != 200:
@@ -365,28 +372,40 @@ async def run_react_agent_gemini(
             text_response = "".join(text_parts).strip()
 
             if function_calls:
+                ended_on_tool_call = True
                 contents.append(content)
-                response_parts: list[dict[str, Any]] = []
 
+                prepared_calls: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
                 for fc in function_calls:
                     tool_name = fc.get("name") or ""
-                    arguments = fc.get("args") or {}
+                    raw_args = fc.get("args")
+                    arguments = raw_args if isinstance(raw_args, dict) else {}
                     trace.add_thought(
                         target_model,
                         "CALL_TOOL",
                         f"Kích hoạt công cụ '{tool_name}' với tham số: {json.dumps(arguments, ensure_ascii=False)}",
                         call_latency,
                     )
-                    observation = await _run_single_tool(
-                        tool_name,
-                        arguments,
-                        tool_map,
-                        trace,
-                        verified_user=verified_user,
-                        identity_secret=identity_secret,
-                        service_code=service_code,
-                        company_id=company_id,
+                    prepared_calls.append((fc, tool_name, arguments))
+
+                observations = await asyncio.gather(
+                    *(
+                        _run_single_tool(
+                            tool_name,
+                            arguments,
+                            tool_map,
+                            trace,
+                            verified_user=verified_user,
+                            identity_secret=identity_secret,
+                            service_code=service_code,
+                            company_id=company_id,
+                        )
+                        for _, tool_name, arguments in prepared_calls
                     )
+                )
+
+                response_parts: list[dict[str, Any]] = []
+                for (fc, tool_name, _), observation in zip(prepared_calls, observations):
                     fn_response_payload: dict[str, Any] = {
                         "name": tool_name,
                         "response": {"output": observation},
@@ -400,14 +419,15 @@ async def run_react_agent_gemini(
                 continue
 
             # Final answer produced
+            ended_on_tool_call = False
             final_text = text_response
             trace.add_synthesis(target_model, call_latency, final_text)
             break
 
         # Guaranteed Final Synthesis if max_loops ended on a tool call
-        if not final_text:
+        if not final_text and ended_on_tool_call:
             call_start = time.perf_counter()
-            res = await client.post(url, json=_build_payload(include_tools=False))
+            res = await client.post(url, json=_build_payload(include_tools=False), headers=gemini_headers)
             call_latency = round((time.perf_counter() - call_start) * 1000, 2)
             if res.status_code == 200:
                 res_data = res.json()
@@ -422,7 +442,8 @@ async def run_react_agent_gemini(
         final_text = "Xin lỗi, tôi đã thu thập dữ liệu nhưng chưa thể tổng hợp câu trả lời hoàn chỉnh. Vui lòng thử hỏi lại cụ thể hơn."
 
     _finalize_usage(final_text)
-    trace.print_console_summary()
+    if settings.is_development:
+        trace.print_console_summary()
     return final_text, trace.to_dict()
 
 
@@ -480,6 +501,7 @@ async def run_react_agent_openai(
     }
 
     final_text = ""
+    ended_on_tool_call = False
     loops = 0
     total_prompt_tokens = 0
     total_completion_tokens = 0
@@ -558,6 +580,7 @@ async def run_react_agent_openai(
             content_text = (assistant_msg.get("content") or "").strip()
 
             if tool_calls:
+                ended_on_tool_call = True
                 # Preserve exact assistant message with tool_calls for conversation continuity
                 chat_messages.append({
                     "role": "assistant",
@@ -565,6 +588,7 @@ async def run_react_agent_openai(
                     "tool_calls": tool_calls,
                 })
 
+                prepared_openai_calls: list[tuple[str, str, dict[str, Any], str | None]] = []
                 for tc in tool_calls:
                     tc_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
                     fn = tc.get("function") or {}
@@ -576,8 +600,13 @@ async def run_react_agent_openai(
                         parse_err = None
                     else:
                         try:
-                            arguments = json.loads(raw_args) if raw_args else {}
-                            parse_err = None
+                            parsed = json.loads(raw_args) if raw_args else {}
+                            if isinstance(parsed, dict):
+                                arguments = parsed
+                                parse_err = None
+                            else:
+                                arguments = {}
+                                parse_err = "JSON tham số phải là một object hợp lệ."
                         except Exception as je:
                             arguments = {}
                             parse_err = f"JSON tham số không hợp lệ: {je}"
@@ -588,14 +617,16 @@ async def run_react_agent_openai(
                         f"Kích hoạt công cụ '{tool_name}' với tham số: {json.dumps(arguments, ensure_ascii=False)}",
                         call_latency,
                     )
+                    prepared_openai_calls.append((tc_id, tool_name, arguments, parse_err))
 
-                    if parse_err:
-                        trace.add_validation(tool_name, False, parse_err)
-                        observation: Any = {"error": parse_err}
-                    else:
-                        observation = await _run_single_tool(
-                        tool_name,
-                        arguments,
+                async def _exec_prepared(item: tuple[str, str, dict[str, Any], str | None]) -> Any:
+                    _, t_name, t_args, p_err = item
+                    if p_err:
+                        trace.add_validation(t_name, False, p_err)
+                        return {"error": p_err}
+                    return await _run_single_tool(
+                        t_name,
+                        t_args,
                         tool_map,
                         trace,
                         verified_user=verified_user,
@@ -604,6 +635,9 @@ async def run_react_agent_openai(
                         company_id=company_id,
                     )
 
+                observations = await asyncio.gather(*(_exec_prepared(item) for item in prepared_openai_calls))
+
+                for (tc_id, tool_name, _, _), observation in zip(prepared_openai_calls, observations):
                     chat_messages.append({
                         "role": "tool",
                         "tool_call_id": tc_id,
@@ -613,12 +647,13 @@ async def run_react_agent_openai(
                 continue
 
             # Final natural-language answer produced
+            ended_on_tool_call = False
             final_text = content_text
             trace.add_synthesis(target_model, call_latency, final_text)
             break
 
         # Guaranteed Final Synthesis if max_loops ended on a tool call
-        if not final_text:
+        if not final_text and ended_on_tool_call:
             call_start = time.perf_counter()
             res = await client.post(base_url, json=_build_payload(include_tools=False), headers=headers)
             call_latency = round((time.perf_counter() - call_start) * 1000, 2)
@@ -634,5 +669,6 @@ async def run_react_agent_openai(
         final_text = "Xin lỗi, tôi đã thu thập dữ liệu nhưng chưa thể tổng hợp câu trả lời hoàn chỉnh. Vui lòng thử hỏi lại cụ thể hơn."
 
     _finalize_usage(final_text)
-    trace.print_console_summary()
+    if settings.is_development:
+        trace.print_console_summary()
     return final_text, trace.to_dict()

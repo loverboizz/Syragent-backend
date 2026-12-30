@@ -8,7 +8,6 @@ Handles:
 
 import io
 import re
-from typing import BinaryIO
 
 from bs4 import BeautifulSoup
 from docx import Document

@@ -67,10 +67,13 @@ async def _embed_via_google_direct(text: str, api_key: str) -> list[float]:
         "content": {"parts": [{"text": text}]},
         "outputDimensionality": EMBEDDING_DIMENSION,
     }
-    url = f"{GOOGLE_EMBEDDING_API_URL}?key={api_key}"
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        response = await client.post(url, json=payload)
+        response = await client.post(GOOGLE_EMBEDDING_API_URL, json=payload, headers=headers)
         if response.status_code != 200:
             if _is_google_fallback_error(response.status_code, response.text):
                 if response.status_code == 400:

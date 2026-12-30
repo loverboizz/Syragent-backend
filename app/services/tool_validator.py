@@ -206,8 +206,9 @@ def truncate_payload(data: Any, max_bytes: int = 4096) -> Any:
 
     try:
         raw_json = json.dumps(data, ensure_ascii=False)
-        if len(raw_json.encode("utf-8")) > max_bytes:
-            truncated_text = raw_json[:max_bytes]
+        raw_bytes = raw_json.encode("utf-8")
+        if len(raw_bytes) > max_bytes:
+            truncated_text = raw_bytes[:max_bytes].decode("utf-8", errors="ignore")
             return {
                 "_raw_snippet": truncated_text,
                 "_truncated": True,

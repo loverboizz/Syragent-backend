@@ -353,7 +353,13 @@ async def list_agent_chunks(
         stmt = stmt.where(_source_filter_clause(source.strip()))
 
     if search is not None and search.strip() != "":
-        stmt = stmt.where(KnowledgeChunk.content.ilike(f"%{search.strip()}%"))
+        escaped_search = (
+            search.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        stmt = stmt.where(KnowledgeChunk.content.ilike(f"%{escaped_search}%", escape="\\"))
 
     if only_active is True:
         stmt = stmt.where(KnowledgeChunk.is_active.is_(True))

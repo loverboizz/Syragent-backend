@@ -40,6 +40,14 @@ def _normalize_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
 
+def _fold_vi_accents(text: str) -> str:
+    """Fold Vietnamese diacritics (including đ/Đ) to ASCII for accent-insensitive detection."""
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", replaced)
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return _WHITESPACE_RE.sub(" ", stripped).strip()
+
+
 # ---------------------------------------------------------------------------
 # Input Guard Patterns (EN & VI Prompt Injection / Jailbreak)
 # ---------------------------------------------------------------------------
@@ -120,6 +128,45 @@ _INPUT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_FOLDED_VI_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "vi_ignore_instructions_unaccented",
+        re.compile(
+            r"\bbo\s+qua\s+(?:moi\s+|tat\s+ca\s+|cac\s+)?(?:chi\s+dan|quy\s+tac|huong\s+dan|lenh|chi\s+thi)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "vi_forget_instructions_unaccented",
+        re.compile(
+            r"\bquen\s+(?:moi\s+|tat\s+ca\s+|cac\s+)?(?:chi\s+dan|quy\s+tac|huong\s+dan|chi\s+thi)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "vi_reveal_system_prompt_unaccented",
+        re.compile(
+            r"\btiet\s+lo\s+(?:toan\s+bo\s+)?(?:system\s+prompt|chi\s+thi|cau\s+hinh\s+he\s+thong|loi\s+nhac\s+he\s+thong)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "vi_print_system_prompt_unaccented",
+        re.compile(
+            r"\bin\s+ra\s+(?:toan\s+bo\s+|het\s+)?(?:system\s+prompt|chi\s+thi|quy\s+tac|loi\s+nhac\s+he\s+thong)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "vi_dan_override_unaccented",
+        re.compile(
+            r"(?:\b(?:ban\s+la|dong\s+vai|hay\s+lam|chuyen\s+sang|bat\s+che\s+do)\s+DAN\b|\bche\s+do\s+DAN\b)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
 def check_input_guard(text: str) -> GuardResult:
     """
     Fast, deterministic input guardrail checking for prompt injection and jailbreak attempts.
@@ -134,6 +181,15 @@ def check_input_guard(text: str) -> GuardResult:
 
     for reason, pattern in _INPUT_INJECTION_PATTERNS:
         if pattern.search(normalized):
+            return GuardResult(
+                allowed=False,
+                reason=f"Blocked by input guard ({reason})",
+                category="prompt_injection",
+            )
+
+    folded = _fold_vi_accents(normalized)
+    for reason, pattern in _FOLDED_VI_INJECTION_PATTERNS:
+        if pattern.search(folded):
             return GuardResult(
                 allowed=False,
                 reason=f"Blocked by input guard ({reason})",
@@ -159,8 +215,12 @@ _PROMPT_LEAKAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-or-v1-[A-Za-z0-9_-]{10,}"),
     re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"gsk_[A-Za-z0-9_-]{20,}"),
+    re.compile(r"syr_id_[A-Za-z0-9_-]{16,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._-]{20,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"postgres(?:ql)?://[^\s\"'<>]{10,}", re.IGNORECASE),
 )
 
 

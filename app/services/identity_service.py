@@ -237,20 +237,34 @@ def verify_outbound_tool_signature(
     return hmac.compare_digest(expected, signature or "")
 
 
+def _escape_ctx_val(val: str) -> str:
+    """Neutralize prompt-delimiter brackets & quotes in runtime user claims."""
+    return (
+        val.replace("[", "(")
+        .replace("]", ")")
+        .replace("'", "`")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
 def format_verified_user_runtime_context(user: VerifiedEndUser) -> str:
     """
     Format concise verified end-user profile for LLM runtime_context
     (kept strictly outside RAG query embedding and static system_instruction).
     """
-    parts = [f"ID='{user.user_id}'"]
+    parts = [f"ID='{_escape_ctx_val(user.user_id)}'"]
     if user.name:
-        parts.append(f"Tên='{user.name}'")
+        parts.append(f"Tên='{_escape_ctx_val(user.name)}'")
     if user.email:
-        parts.append(f"Email='{user.email}'")
+        parts.append(f"Email='{_escape_ctx_val(user.email)}'")
     if user.role:
-        parts.append(f"Vai trò='{user.role}'")
+        parts.append(f"Vai trò='{_escape_ctx_val(user.role)}'")
     if user.metadata:
-        meta_str = ", ".join(f"{k}={v}" for k, v in user.metadata.items())
+        meta_str = ", ".join(
+            f"{_escape_ctx_val(k)}={_escape_ctx_val(v)}"
+            for k, v in user.metadata.items()
+        )
         parts.append(f"Thuộc tính=({meta_str})")
     return (
         "[NGƯỜI DÙNG ĐÃ XÁC THỰC TRÊN HỆ THỐNG DOANH NGHIỆP: "
@@ -264,8 +278,6 @@ def inspect_enterprise_identity_token(token: str, secret: str | None) -> dict[st
     Stateless diagnostics for the admin "Verify token" tool. Never stores or logs the token.
     Returns {valid, code, message, claims, expires_in_seconds}.
     """
-    import time as _time
-
     result: dict[str, Any] = {
         "valid": False,
         "code": "identity_invalid",
@@ -291,7 +303,7 @@ def inspect_enterprise_identity_token(token: str, secret: str | None) -> dict[st
         try:
             exp = jwt.get_unverified_claims(raw).get("exp")
             if isinstance(exp, (int, float)):
-                result["expires_in_seconds"] = int(exp - _time.time())
+                result["expires_in_seconds"] = int(exp - time.time())
         except JWTError:
             pass
         return result
@@ -316,6 +328,6 @@ def inspect_enterprise_identity_token(token: str, secret: str | None) -> dict[st
             "email": user.email,
             "role": user.role,
         },
-        expires_in_seconds=int(exp - _time.time()) if isinstance(exp, (int, float)) else None,
+        expires_in_seconds=int(exp - time.time()) if isinstance(exp, (int, float)) else None,
     )
     return result

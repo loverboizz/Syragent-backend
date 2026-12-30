@@ -110,6 +110,11 @@ OPENROUTER_MODEL_MAP: dict[str, str] = {
 # ---------------------------------------------------------------------------
 # 1. Resilient Hybrid Retrieval (Vector + Keyword + RRF + Active Filtering)
 # ---------------------------------------------------------------------------
+def _escape_ilike(val: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcard characters (\\, %, _)."""
+    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 async def _keyword_fallback_search(
     db: AsyncSession,
     agent_id: uuid.UUID,
@@ -128,7 +133,10 @@ async def _keyword_fallback_search(
     if not tokens:
         return []
 
-    conditions = [KnowledgeChunk.content.ilike(f"%{tok}%") for tok in tokens]
+    conditions = [
+        KnowledgeChunk.content.ilike(f"%{_escape_ilike(tok)}%", escape="\\")
+        for tok in tokens
+    ]
     stmt = (
         select(KnowledgeChunk)
         .where(
@@ -365,7 +373,11 @@ async def _call_gemini_generate(
 ) -> tuple[str, dict[str, Any]]:
     """Call Google Gemini generateContent API with native systemInstruction & token metering."""
     target_model = _normalize_gemini_model(model_name)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent"
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
 
     safe_temp = max(0.0, min(1.0, float(temperature if temperature is not None else 0.3)))
     if messages is not None:
@@ -388,7 +400,7 @@ async def _call_gemini_generate(
     )
 
     async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-        res = await client.post(url, json=payload)
+        res = await client.post(url, json=payload, headers=headers)
         if res.status_code != 200:
             if is_gemini_geo_blocked(res.status_code, res.text):
                 raise GeminiGeoBlockedError(f"Gemini API Error ({res.status_code}): {res.text}")
@@ -551,7 +563,11 @@ async def _call_gemini_stream(
 ) -> AsyncIterator[str]:
     """Call Google Gemini streamGenerateContent API via SSE."""
     target_model = _normalize_gemini_model(model_name)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:streamGenerateContent?alt=sse&key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:streamGenerateContent?alt=sse"
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
     safe_temp = max(0.0, min(1.0, float(temperature if temperature is not None else 0.3)))
 
     contents = _messages_to_gemini_contents(messages) if messages is not None else [
@@ -568,7 +584,7 @@ async def _call_gemini_stream(
         payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
     async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-        async with client.stream("POST", url, json=payload) as response:
+        async with client.stream("POST", url, json=payload, headers=headers) as response:
             if response.status_code != 200:
                 err_body = (await response.aread()).decode("utf-8", errors="ignore")
                 if is_gemini_geo_blocked(response.status_code, err_body):
@@ -1105,9 +1121,9 @@ def summarize_earlier_turns(
     if not earlier_messages:
         return ""
 
-    highlights: list[str] = []
+    highlights_reversed: list[str] = []
     used = 0
-    for msg in earlier_messages:
+    for msg in reversed(earlier_messages):
         role = msg.get("role")
         content = re.sub(r"\s+", " ", (msg.get("content") or "").strip())
         if not content:
@@ -1118,12 +1134,13 @@ def summarize_earlier_turns(
         line = f"- {prefix}: {snippet}"
         if used + len(line) + 1 > max_chars:
             break
-        highlights.append(line)
+        highlights_reversed.append(line)
         used += len(line) + 1
 
-    if not highlights:
+    if not highlights_reversed:
         return ""
-    return "[TÓM TẮT CÁC LƯỢT HỘI THOẠI TRƯỚC]:\n" + "\n".join(highlights)
+    highlights_reversed.reverse()
+    return "[TÓM TẮT CÁC LƯỢT HỘI THOẠI TRƯỚC]:\n" + "\n".join(highlights_reversed)
 
 
 # ---------------------------------------------------------------------------

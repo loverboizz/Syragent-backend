@@ -9,7 +9,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select, desc
+from sqlalchemy import select, desc
 from sqlalchemy.orm import selectinload, joinedload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -73,13 +73,19 @@ async def list_conversations(
         stmt = stmt.where(ConversationSession.status == status_filter)
 
     if search:
-        search_pattern = f"%{search.strip()}%"
+        escaped_search = (
+            search.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        search_pattern = f"%{escaped_search}%"
         stmt = stmt.where(
-            (ConversationSession.title.ilike(search_pattern))
-            | (ConversationSession.visitor_id.ilike(search_pattern))
-            | (ConversationSession.external_user_id.ilike(search_pattern))
-            | (ConversationSession.external_user_name.ilike(search_pattern))
-            | (ConversationSession.external_user_email.ilike(search_pattern))
+            (ConversationSession.title.ilike(search_pattern, escape="\\"))
+            | (ConversationSession.visitor_id.ilike(search_pattern, escape="\\"))
+            | (ConversationSession.external_user_id.ilike(search_pattern, escape="\\"))
+            | (ConversationSession.external_user_name.ilike(search_pattern, escape="\\"))
+            | (ConversationSession.external_user_email.ilike(search_pattern, escape="\\"))
         )
 
     stmt = stmt.limit(limit).offset(offset)

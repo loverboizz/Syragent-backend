@@ -15,7 +15,7 @@ import csv
 import io
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
@@ -534,6 +534,15 @@ async def update_quota_config(
     return await _build_quota_response(db, current_user)
 
 
+def _csv_safe(value: Any) -> Any:
+    """Neutralize spreadsheet formula injection (DDE) in exported CSV text cells."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{value}"
+    return value
+
+
 @router.get(
     "/export",
     summary="Export usage logs as UTF-8 CSV file",
@@ -577,10 +586,10 @@ async def export_usage_csv(
         cost_usd = round(float(log.estimated_cost_usd or 0), 6)
         writer.writerow([
             log.created_at.isoformat() if log.created_at else "",
-            svc_name or "—",
-            log.operation_type,
-            log.llm_provider,
-            log.model_name,
+            _csv_safe(svc_name or "—"),
+            _csv_safe(log.operation_type),
+            _csv_safe(log.llm_provider),
+            _csv_safe(log.model_name),
             log.prompt_tokens,
             log.completion_tokens,
             log.total_tokens,
@@ -588,7 +597,7 @@ async def export_usage_csv(
             int(round(cost_usd * USD_TO_VND_RATE)),
             round(float(log.latency_ms or 0), 1),
             "estimated" if log.is_estimated else "provider",
-            log.status,
+            _csv_safe(log.status),
         ])
 
     buf.seek(0)

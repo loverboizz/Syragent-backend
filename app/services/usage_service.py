@@ -14,6 +14,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session_factory
@@ -112,9 +113,19 @@ async def get_or_create_company_quota(
         warning_threshold_pct=80,
         enforcement_mode=QuotaEnforcementMode.WARN_ONLY.value,
     )
-    db.add(quota)
-    await db.flush()
-    return quota
+    try:
+        async with db.begin_nested():
+            db.add(quota)
+            await db.flush()
+        return quota
+    except IntegrityError:
+        res = await db.execute(
+            select(CompanyQuota).where(CompanyQuota.company_id == company_id)
+        )
+        existing = res.scalar_one_or_none()
+        if existing is not None:
+            return existing
+        raise
 
 
 async def check_quota_allowed(
