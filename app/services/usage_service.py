@@ -140,6 +140,10 @@ async def check_quota_allowed(
     Returns:
       (allowed: bool, message: str | None, meta: dict)
     """
+    # Ensure expired paid subscriptions revert to STARTER before evaluating limits
+    from app.services.billing_service import check_and_sync_company_expiration
+
+    await check_and_sync_company_expiration(db, company_id)
     quota = await get_or_create_company_quota(db, company_id)
     month_start = get_month_start_utc()
 

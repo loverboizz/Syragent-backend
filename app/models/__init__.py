@@ -12,6 +12,13 @@ from app.models.knowledge_chunk import KnowledgeChunk
 from app.models.conversation import ConversationSession, ChatMessageRecord
 from app.models.agent_tool import AgentTool, HttpMethod, ToolActionType
 from app.models.usage import UsageLog, CompanyQuota, UsageOperationType, QuotaEnforcementMode
+from app.models.billing import (
+    CompanySubscription,
+    PaymentOrder,
+    SubscriptionStatus,
+    PaymentOrderStatus,
+    PaymentOrderType,
+)
 
 __all__ = [
     "Company",
@@ -31,5 +38,10 @@ __all__ = [
     "CompanyQuota",
     "UsageOperationType",
     "QuotaEnforcementMode",
+    "CompanySubscription",
+    "PaymentOrder",
+    "SubscriptionStatus",
+    "PaymentOrderStatus",
+    "PaymentOrderType",
 ]
 

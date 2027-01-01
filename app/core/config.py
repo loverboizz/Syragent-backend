@@ -37,6 +37,13 @@ class Settings(BaseSettings):
     # --- Syragent Widget Identity Verification (Level 2 — HS256 JWT & HMAC) ---
     SYRAGENT_IDENTITY_SECRET: str = ""
 
+    # --- PayOS VietQR Payment Gateway (Tier Subscription Billing) ---
+    PAYOS_CLIENT_ID: str = ""
+    PAYOS_API_KEY: str = ""
+    PAYOS_CHECKSUM_KEY: str = ""
+    FRONTEND_BASE_URL: str = "http://localhost:5173"
+    PAYOS_DEMO_AMOUNT_OVERRIDE: int = 0
+
     # --- Platform Managed AI Keys (Syragent Managed Infrastructure) ---
     GOOGLE_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
@@ -52,6 +59,10 @@ class Settings(BaseSettings):
         "SECRET_KEY",
         "ENCRYPTION_KEY",
         "SYRAGENT_IDENTITY_SECRET",
+        "PAYOS_CLIENT_ID",
+        "PAYOS_API_KEY",
+        "PAYOS_CHECKSUM_KEY",
+        "FRONTEND_BASE_URL",
         "GOOGLE_API_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -75,6 +86,10 @@ class Settings(BaseSettings):
     @property
     def is_development(self) -> bool:
         return self.APP_ENV == "development"
+
+    @property
+    def payos_configured(self) -> bool:
+        return bool(self.PAYOS_CLIENT_ID and self.PAYOS_API_KEY and self.PAYOS_CHECKSUM_KEY)
 
 
 # Singleton instance — import this everywhere

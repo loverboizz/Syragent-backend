@@ -65,6 +65,10 @@ class PermissionCode(str, enum.Enum):
     USAGE_READ = "usage:read"
     USAGE_MANAGE = "usage:manage"
 
+    # Billing & Tier Subscriptions
+    BILLING_READ = "billing:read"
+    BILLING_MANAGE = "billing:manage"
+
 
 ALL_PERMISSION_CODES: frozenset[str] = frozenset(p.value for p in PermissionCode)
 
@@ -295,5 +299,20 @@ PERMISSION_CATALOG: list[PermissionCatalogItem] = [
         "module_label": "Thống kê & Hạn mức (Usage)",
         "label": "Cấu hình hạn mức Quota",
         "description": "Chỉnh sửa hạn mức token/lượt gọi hàng tháng, ngưỡng cảnh báo và chế độ chặn vượt hạn mức",
+    },
+    # 10. Billing & Subscriptions
+    {
+        "code": PermissionCode.BILLING_READ.value,
+        "module": "billing",
+        "module_label": "Gói cước & Thanh toán",
+        "label": "Xem gói cước & lịch sử giao dịch",
+        "description": "Xem gói đăng ký hiện tại, bảng giá Tier và lịch sử hóa đơn thanh toán PayOS",
+    },
+    {
+        "code": PermissionCode.BILLING_MANAGE.value,
+        "module": "billing",
+        "module_label": "Gói cước & Thanh toán",
+        "label": "Nâng/hạ gói & thanh toán PayOS",
+        "description": "Tạo đơn nâng cấp/gia hạn gói Tier qua VietQR PayOS, hủy đơn và hạ gói cước",
     },
 ]
