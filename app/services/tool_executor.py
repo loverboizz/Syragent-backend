@@ -103,6 +103,146 @@ async def execute_tool(
     raw_path = raw_parts.path or ""
     _ALLOWED_SANDBOX_HOSTS = {"syragent-backend.onrender.com", "localhost", "127.0.0.1"}
     is_internal_sandbox = raw_host in _ALLOWED_SANDBOX_HOSTS and raw_path.startswith("/api/v1/sandbox/")
+    is_internal_support = raw_host in _ALLOWED_SANDBOX_HOSTS and raw_path.startswith("/api/v1/support-tools/")
+
+    if is_internal_support:
+        is_platform_support = (service_code or "").strip().lower() == "syragent-agent"
+        if not is_platform_support:
+            elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+            return {
+                "success": False,
+                "status_code": 403,
+                "data": None,
+                "latency_ms": elapsed,
+                "error": "Công cụ hỗ trợ nền tảng chỉ khả dụng cho trợ lý chính thức Syragent.",
+            }
+
+        needs_verified = (
+            _contains_identity_placeholder(raw_url)
+            or raw_path == "/api/v1/support-tools/my-account"
+            or raw_path == "/api/v1/support-tools/my-billing"
+            or raw_path.startswith("/api/v1/support-tools/diagnose/")
+            or raw_path.startswith("/api/v1/support-tools/quality-report/")
+        )
+        if needs_verified and verified_user is None:
+            elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+            return {
+                "success": False,
+                "status_code": 401,
+                "data": None,
+                "latency_ms": elapsed,
+                "error": "Công cụ này yêu cầu người dùng đã đăng nhập tài khoản Syragent để xác thực danh tính. Hãy mời anh/chị đăng nhập Syragent Dashboard trước.",
+            }
+
+        try:
+            from fastapi import HTTPException
+            from app.core.database import async_session_factory
+            from app.api.v1.support_tools import (
+                GenerateToolJsonRequest,
+                check_domain_whitelist_impl,
+                diagnose_my_service_impl,
+                estimate_monthly_ai_cost_impl,
+                generate_tool_import_json_impl,
+                get_integration_handoff_pack_impl,
+                get_my_account_impl,
+                get_my_billing_impl,
+                get_service_quality_report_impl,
+            )
+
+            res_data = None
+            verified_uid = verified_user.user_id if verified_user is not None else None
+
+            if raw_path == "/api/v1/support-tools/estimate-cost":
+                res_data = estimate_monthly_ai_cost_impl(
+                    monthly_messages=int(args.get("monthly_messages", 5000)),
+                    model_name=str(args.get("model_name", "models/gemini-3.6-flash")),
+                    avg_tokens_per_message=int(args.get("avg_tokens_per_message", 1200)),
+                )
+            elif raw_path == "/api/v1/support-tools/my-account":
+                async with async_session_factory() as db:
+                    res_data = await get_my_account_impl(db=db, verified_user_id=verified_uid)
+            elif raw_path.startswith("/api/v1/support-tools/diagnose/"):
+                sc = str(args.get("service_code", "")).strip()
+                async with async_session_factory() as db:
+                    res_data = await diagnose_my_service_impl(
+                        db=db,
+                        verified_user_id=verified_uid,
+                        service_code=sc,
+                    )
+            elif raw_path.startswith("/api/v1/support-tools/integration-pack/"):
+                sc = str(args.get("service_code", "")).strip()
+                lvl = int(args.get("level", 2))
+                fw = str(args.get("framework", "html")).strip()
+                async with async_session_factory() as db:
+                    res_data = await get_integration_handoff_pack_impl(
+                        db=db,
+                        service_code=sc,
+                        level=lvl,
+                        framework=fw,
+                        verified_user_id=verified_uid,
+                    )
+            elif raw_path.startswith("/api/v1/support-tools/check-whitelist/"):
+                sc = str(args.get("service_code", "")).strip()
+                web_url = str(args.get("website_url", "")).strip()
+                async with async_session_factory() as db:
+                    res_data = await check_domain_whitelist_impl(
+                        db=db,
+                        service_code=sc,
+                        website_url=web_url,
+                        verified_user_id=verified_uid,
+                    )
+            elif raw_path == "/api/v1/support-tools/generate-tool-json":
+                req_obj = GenerateToolJsonRequest(
+                    tool_name=str(args.get("tool_name", "custom_tool")),
+                    business_api_url=str(args.get("business_api_url", "")),
+                    http_method=str(args.get("http_method", "GET")),
+                    description=str(args.get("description", "")),
+                    requires_user_identity=bool(args.get("requires_user_identity", True)),
+                    user_id_param_name=str(args.get("user_id_param_name", "customer_id")),
+                    extra_params=args.get("extra_params") if isinstance(args.get("extra_params"), list) else [],
+                )
+                res_data = generate_tool_import_json_impl(req_obj)
+            elif raw_path == "/api/v1/support-tools/my-billing":
+                async with async_session_factory() as db:
+                    res_data = await get_my_billing_impl(db=db, verified_user_id=verified_uid)
+            elif raw_path.startswith("/api/v1/support-tools/quality-report/"):
+                sc = str(args.get("service_code", "")).strip()
+                days_val = int(args.get("days", 30))
+                async with async_session_factory() as db:
+                    res_data = await get_service_quality_report_impl(
+                        db=db,
+                        verified_user_id=verified_uid,
+                        service_code=sc,
+                        days=days_val,
+                    )
+
+            if res_data is not None:
+                elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+                return {
+                    "success": True,
+                    "status_code": 200,
+                    "data": truncate_payload(res_data, max_bytes=6144),
+                    "latency_ms": elapsed,
+                    "error": None,
+                }
+        except HTTPException as http_exc:
+            elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+            return {
+                "success": False,
+                "status_code": http_exc.status_code,
+                "data": http_exc.detail if isinstance(http_exc.detail, dict) else {"detail": str(http_exc.detail)},
+                "latency_ms": elapsed,
+                "error": str(http_exc.detail),
+            }
+        except Exception as exc:
+            elapsed = round((time.perf_counter() - start_time) * 1000, 2)
+            return {
+                "success": False,
+                "status_code": 500,
+                "data": None,
+                "latency_ms": elapsed,
+                "error": f"Lỗi thực thi công cụ hỗ trợ: {exc}",
+            }
 
     if is_internal_sandbox:
         try:

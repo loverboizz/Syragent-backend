@@ -16,6 +16,7 @@ from app.api.v1.agent_tools import router as agent_tools_router
 from app.api.v1.sandbox_erp import router as sandbox_erp_router
 from app.api.v1.usage import router as usage_router
 from app.api.v1.billing import router as billing_router
+from app.api.v1.support_tools import router as support_tools_router
 
 api_v1_router = APIRouter()
 
@@ -31,3 +32,4 @@ api_v1_router.include_router(agent_tools_router)
 api_v1_router.include_router(sandbox_erp_router)
 api_v1_router.include_router(usage_router)
 api_v1_router.include_router(billing_router)
+api_v1_router.include_router(support_tools_router)

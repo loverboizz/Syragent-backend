@@ -198,6 +198,7 @@ async def test_checkout_webhook_idempotency_renewal_downgrade_expiration():
         patch("app.services.billing_service.settings.PAYOS_CLIENT_ID", "cid_1"),
         patch("app.services.billing_service.settings.PAYOS_API_KEY", "key_1"),
         patch("app.services.billing_service.settings.PAYOS_CHECKSUM_KEY", TEST_CHECKSUM_KEY),
+        patch("app.services.billing_service.settings.PAYOS_DEMO_AMOUNT_OVERRIDE", 0),
         patch("app.services.payos_client.create_payment_link", new=AsyncMock(return_value=mock_payos_resp)),
     ):
         order = await billing_service.create_checkout_order(
@@ -245,6 +246,7 @@ async def test_checkout_webhook_idempotency_renewal_downgrade_expiration():
     # 4. Early renewal of same GROWTH (MONTHLY) stacks +30 days onto existing period_end
     with (
         patch("app.services.billing_service.settings.PAYOS_CLIENT_ID", ""),
+        patch("app.services.billing_service.settings.PAYOS_DEMO_AMOUNT_OVERRIDE", 0),
         patch("app.services.billing_service.settings.APP_ENV", "development"),
     ):
         renew_order = await billing_service.create_checkout_order(
